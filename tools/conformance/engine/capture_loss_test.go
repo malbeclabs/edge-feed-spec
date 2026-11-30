@@ -47,16 +47,15 @@ func findingsWithStatus(fs []core.Finding, rule string, st core.Status) []core.F
 
 // --- MBP.DELTA.PERINSTR_DENSITY, the rule the loss amplifies through ---
 
-// The per-instrument density rule reports a gap even on a channel whose frame
-// series has a hole, deliberately: at that layer a publisher's skip and a lost
-// datagram look identical, and the rule speaks up rather than let a later
-// reconstruction mismatch carry the blame. Admitted capture loss is the one case
-// that is not a judgement call — the file says the recorder failed to write
-// datagrams in this window — so the missing numbers belong to the archive.
+// A per-instrument gap on a channel instance whose datagram series is dense is the
+// publisher's skip, and is reported. A gap behind a hole in that series is loss
+// (mbp_transport_loss_test.go), and a gap the capture admits it caused belongs to
+// the archive: the file says the recorder failed to write datagrams in this
+// window, so the missing numbers are not the publisher's.
 func TestAdmittedCaptureLossIsNotAPublisherGap(t *testing.T) {
-	// The control: the same gap with nothing admitting it. This is the behaviour
-	// the change must leave alone — a publisher that skips a number is still
-	// reported, whatever the transport did.
+	// The control: a skip on a dense datagram series, with nothing admitting loss.
+	// This is the behaviour the change must leave alone: a publisher that skips a
+	// number is still reported.
 	t.Run("unadmitted gap stays a violation", func(t *testing.T) {
 		e, ac, feed := mbpFeeder(t)
 		feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
@@ -64,7 +63,7 @@ func TestAdmittedCaptureLossIsNotAPublisherGap(t *testing.T) {
 		// Zero is a no-op, not an admission: a recorder writes epb_dropcount = 0 on
 		// every clean packet, and treating that as loss would taint every window.
 		e.ObserveCaptureLoss(0)
-		feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 7)))
+		feed(mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 7)))
 		e.Flush()
 
 		if got := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation); len(got) != 1 {
