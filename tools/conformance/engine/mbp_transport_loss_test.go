@@ -217,3 +217,98 @@ func TestMBPDensityLossIsNotRenamedByAnIdleInstance(t *testing.T) {
 			unver[0].Reason, core.ReasonLoss)
 	}
 }
+
+// A datagram truncated in transit keeps its Sequence Number, so it leaves no gap,
+// but the delta it lost breaks the instrument's chain as a lost datagram does.
+func TestMBPGapBehindATruncatedDatagramIsUnverifiable(t *testing.T) {
+	e, ac, feed := mbpFeeder(t)
+	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	cut := mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6))
+	cut.raw = cut.raw[:len(cut.raw)-4]
+	feed(cut)
+	feed(mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 7)))
+	e.Flush()
+
+	if got := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation); len(got) != 0 {
+		t.Errorf("a gap a truncated datagram accounts for was graded a Violation: %s", got[0].Detail)
+	}
+	unver := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Unverifiable)
+	if len(unver) != 1 || unver[0].Reason != core.ReasonLoss {
+		t.Errorf("got %v, want one unverifiable, reason loss", unver)
+	}
+}
+
+// A datagram too short to carry a frame header names no channel, so it can
+// account for a gap on any channel of its port.
+func TestMBPGapBehindADatagramWithNoChannelIsUnverifiable(t *testing.T) {
+	e, ac, feed := mbpFeeder(t)
+	feed(mbpFrame(core.PortMktData, 0, 3, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	e.Flush()
+	stub := mbpFrame(core.PortMktData, 1, 3, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6))
+	stub.raw = stub.raw[:wire.FrameHeaderLen-1]
+	feed(stub)
+	feed(mbpFrame(core.PortMktData, 1, 3, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 7)))
+	e.Flush()
+
+	if got := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation); len(got) != 0 {
+		t.Errorf("a gap a channel-less datagram accounts for was graded a Violation: %s", got[0].Detail)
+	}
+	if n := len(findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Unverifiable)); n != 1 {
+		t.Errorf("got %d unverifiable finding(s), want 1", n)
+	}
+}
+
+// An instrument first seen after a loss on its channel starts at the channel's
+// current counters: the loss came before anything of it was seen, so it accounts
+// for none of its gaps. Here the instrument's first message is a snapshot group,
+// and its first delta then skips on a dense series.
+func TestMBPInstrumentFirstSeenAfterALossIsNotExcused(t *testing.T) {
+	const late = uint32(2)
+	e, ac, feed := mbpFeeder(t)
+	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	// Datagram 1 is lost; instrument 1 takes the excuse.
+	feed(mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 6)))
+	e.Flush()
+	// Instrument 2 appears through a group at Last Instrument Seq 5.
+	feed(mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(late, 2, 1, 1, 5, 0)))
+	feed(mbpFrame(core.PortSnapshot, 1, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(1, 1000, 5, mbpClearSideBid)))
+	feed(mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(late, 2, 1)))
+	e.Flush()
+	// Its first delta skips from 5 to 8, on a dense datagram series.
+	feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0,
+		mbpLevelUpdate(late, mbpClearSideBid, mbpActionNew, 8, 1000, 6)))
+	e.Flush()
+
+	var got []core.Finding
+	for _, f := range ac.findings {
+		if f.RuleID == "MBP.DELTA.PERINSTR_DENSITY" && f.InstrumentID == late {
+			got = append(got, f)
+		}
+	}
+	if len(got) != 1 || got[0].Status != core.Violation {
+		t.Errorf("instrument %d: got %v, want one violation: a loss before it was first seen excused its skip", late, got)
+	}
+}
+
+// The arrival-time counter is compared with > and spent with max, because the
+// values datagrams carry are not monotonic in classification order across
+// instances.
+func TestMBPLossMarkIgnoresAnEarlierArrival(t *testing.T) {
+	var m mbpLossMark
+	m.spend(mbpLossMark{dropped: 2})
+	// A datagram that arrived before the second drop is classified now.
+	early := mbpLossMark{dropped: 1}
+	if m.behind(early) {
+		t.Error("a datagram that arrived before a drop the instrument already spent reopened it")
+	}
+	m.spend(early)
+	if m.dropped != 2 {
+		t.Errorf("spending an earlier arrival rewound the mark to %d, want 2", m.dropped)
+	}
+	if m.behind(mbpLossMark{dropped: 2}) {
+		t.Error("the spent drop accounts for another gap")
+	}
+	if !m.behind(mbpLossMark{dropped: 3}) {
+		t.Error("a later drop is not seen")
+	}
+}

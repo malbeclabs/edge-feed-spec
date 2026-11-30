@@ -96,19 +96,27 @@ type Engine struct {
 	// rather than captureLossEpoch: they run inside classify, where the engine's
 	// own counter may already have moved on for frames still in the buffer.
 	curCaptureEpoch uint64
-	// mktdataGaps counts, per channel, the forward gaps in the market-data
-	// Sequence Number series of any instance of the channel. It advances in
-	// classification order, when the datagram after the gap is classified.
-	// mktdataEvicted counts, per channel, the evictions that dropped buffered
-	// market-data datagrams of an instance of the channel. It advances at
-	// arrival, so each datagram carries the value it arrived at
-	// (intakeTuple.mktdataEvicted) and is judged against that, the way
-	// captureEpoch is. curMktdataEvicted is that value for the datagram in front
-	// of the engine. The market-by-price density rule reads these loss counters
-	// to tell transport loss from a publisher's skip; see mbpDensityStatus.
+	// mktdataGaps counts, per channel, the market-data datagrams of any instance
+	// of the channel found missing or damaged as they are classified: a forward
+	// gap in the Sequence Number series, and a datagram truncated in transit,
+	// which keeps its Sequence Number but loses deltas. It advances in
+	// classification order.
+	//
+	// mktdataDropped counts, per channel, the market-data datagrams dropped at
+	// arrival: buffered datagrams lost with an evicted instance.
+	// mktdataDroppedAny counts the datagrams too short to name their channel,
+	// which may belong to any channel, as taintPortWide treats them. Both advance
+	// at arrival, so each datagram carries their sum as it stood when it arrived
+	// (intakeTuple.mktdataDropped) and is judged against that, the way
+	// captureEpoch is. curMktdataDropped is that value for the datagram in front
+	// of the engine.
+	//
+	// The market-by-price density rule reads these loss counters to tell
+	// transport loss from a publisher's skip; see mbpDensityStatus.
 	mktdataGaps       map[uint8]uint64
-	mktdataEvicted    map[uint8]uint64
-	curMktdataEvicted uint64
+	mktdataDropped    map[uint8]uint64
+	mktdataDroppedAny uint64
+	curMktdataDropped uint64
 	// eraCounts numbers the eras of each channel instance, for Finding.EraIndex.
 	// It is apart from the trackers on purpose: a tracker that is evicted and
 	// comes back starts a fresh series, and its era ordinal (eraPos) restarts and
@@ -145,7 +153,7 @@ func New(cfg Config, rep report.Reporter) *Engine {
 		sessionEnd:     make(map[refdataKey]struct{}),
 		eraCounts:      make(map[instanceKey]*eraCount),
 		mktdataGaps:    make(map[uint8]uint64),
-		mktdataEvicted: make(map[uint8]uint64),
+		mktdataDropped: make(map[uint8]uint64),
 	}
 }
 
@@ -356,7 +364,7 @@ func (e *Engine) evictOldestInstance() {
 		dropped = true
 	}
 	if dropped && oldest.port == core.PortMktData {
-		e.mktdataEvicted[oldest.ch]++
+		e.mktdataDropped[oldest.ch]++
 	}
 	delete(e.ports, oldest)
 	// The MBO state of the instance spans its three ports, so it goes with the last
@@ -704,6 +712,20 @@ func (e *Engine) markCorrupt(port core.Port, ruleID string, ch *uint8) {
 	// trustworthy Channel ID, so the instance it was keyed under may not
 	// exist on the wire at all. See taintPortWide (F1).
 	e.taintPortWide(port)
+	// A truncated market-data datagram keeps its Sequence Number, so it leaves no
+	// gap, but the deltas it lost break the chains of their instruments as a lost
+	// datagram does. Counted for the market-by-price density rule
+	// (mbpDensityStatus): on its channel when classify has read the Channel ID,
+	// and on every channel when the datagram was too short to carry one. The
+	// first is in classification order and the second at arrival, which is where
+	// each is called from.
+	if port == core.PortMktData {
+		if ch != nil {
+			e.mktdataGaps[*ch]++
+		} else {
+			e.mktdataDroppedAny++
+		}
+	}
 	// The SNAP.TOTAL_ORDERS_COUNT_MATCH under-count check gates on the
 	// in-flight group's own dirty flag, not the port flag, so also taint the
 	// currently-open snapshot group for this channel (if any). A truncated
@@ -762,7 +784,7 @@ func (e *Engine) Process(src netip.Addr, f *wire.Frame, port core.Port, sf []wir
 		pt.lastArrivalSendTSSet = true
 	}
 	tuple := intakeTuple{frame: f, port: port, structFindings: sf, captureEpoch: e.captureLossEpoch,
-		mktdataEvicted: e.mktdataEvicted[f.Header.ChannelID]}
+		mktdataDropped: e.mktdataDropped[f.Header.ChannelID] + e.mktdataDroppedAny}
 
 	res := pt.enqueue(tuple, e.cfg.ReorderWindow)
 	if res.quarantine {
@@ -926,7 +948,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	// frame behind it, not to this one.
 	pt.captureDirty = item.tuple.captureEpoch > pt.captureEpochSeen
 	e.curCaptureEpoch = item.tuple.captureEpoch
-	e.curMktdataEvicted = item.tuple.mktdataEvicted
+	e.curMktdataDropped = item.tuple.mktdataDropped
 	e.curEraOrderID, e.curEraPos = pt.order.id, pt.eraPos
 
 	// Channel-wide reset bookkeeping for MBP, driven by every accepted frame on any

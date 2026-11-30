@@ -85,9 +85,10 @@ type intakeTuple struct {
 	// of it in the window, which arrived before the drop and cannot be the one
 	// the drop explains.
 	captureEpoch uint64
-	// mktdataEvicted is Engine.mktdataEvicted of the datagram's channel as it
-	// stood when the datagram arrived, stamped for the same reason.
-	mktdataEvicted uint64
+	// mktdataDropped is Engine.mktdataDropped of the datagram's channel plus
+	// Engine.mktdataDroppedAny, as they stood when the datagram arrived, stamped
+	// for the same reason.
+	mktdataDropped uint64
 }
 
 // bufferItem wraps an intakeTuple for the per-series min-heap.

@@ -643,9 +643,9 @@ func (e *Engine) mbpGroupStatus(ch uint8, open *mbpOpenSnap) core.Status {
 // Two kinds of loss are told apart. Admitted capture loss (captureEpoch) means the
 // recorder failed to write datagrams it received, so the gap belongs to the
 // archive; its reason is capture_loss. Transport loss (the loss counters) means
-// the datagrams never arrived, or were dropped with an evicted instance; its
-// reason is loss. The reason is final: emitOwnReason keeps emit from renaming it
-// from the channel-wide captureDirty flag.
+// the datagrams never arrived, arrived truncated, or were dropped with an evicted
+// instance; its reason is loss. The reason is final: emitOwnReason keeps emit
+// from renaming it from the channel-wide captureDirty flag.
 //
 // **The excuse is per instrument and it is spent once.** A drop can account for
 // the first gap each chain shows after it, and for nothing after that: the chain
@@ -682,32 +682,33 @@ func (e *Engine) mbpDensityStatus(in *mbpInstr, ch uint8) (core.Status, string) 
 // mbpLossMark is a channel's market-data loss counters as one datagram sees them.
 //
 // gaps is Engine.mktdataGaps, which advances in classification order, as the
-// rules run. evicted is the value of Engine.mktdataEvicted the datagram arrived
-// at. Evictions happen at arrival, and a datagram buffered before an eviction is
-// classified after it, so the current counter would charge that datagram with a
-// loss that happened after it arrived. Stamped values are not monotonic in
-// classification order across instances, so evicted is compared with > and
-// spent with max.
+// rules run. dropped is the value of the arrival-time counters the datagram
+// arrived at (intakeTuple.mktdataDropped). Those drops happen at arrival, and a
+// datagram buffered before one is classified after it, so the current counter
+// would charge that datagram with a loss that happened after it arrived. Stamped
+// values are not monotonic in classification order across instances, so dropped
+// is compared with > and spent with max: a datagram that arrived before a drop
+// the instrument has already spent neither reopens it nor rewinds it.
 type mbpLossMark struct {
-	gaps, evicted uint64
+	gaps, dropped uint64
 }
 
 // mbpLossNow returns the channel's loss counters for the datagram in front of
 // the engine.
 func (e *Engine) mbpLossNow(ch uint8) mbpLossMark {
-	return mbpLossMark{gaps: e.mktdataGaps[ch], evicted: e.curMktdataEvicted}
+	return mbpLossMark{gaps: e.mktdataGaps[ch], dropped: e.curMktdataDropped}
 }
 
 // behind reports whether the channel lost a market-data datagram after m was
 // recorded.
 func (m mbpLossMark) behind(now mbpLossMark) bool {
-	return now.gaps != m.gaps || now.evicted > m.evicted
+	return now.gaps != m.gaps || now.dropped > m.dropped
 }
 
 // spend records now, so a loss before it accounts for no later gap.
 func (m *mbpLossMark) spend(now mbpLossMark) {
 	m.gaps = now.gaps
-	m.evicted = max(m.evicted, now.evicted)
+	m.dropped = max(m.dropped, now.dropped)
 }
 
 // mbpReason renders the bounded metric reason that pairs with the status above.
