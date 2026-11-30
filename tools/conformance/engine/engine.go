@@ -96,6 +96,13 @@ type Engine struct {
 	// rather than captureLossEpoch: they run inside classify, where the engine's
 	// own counter may already have moved on for frames still in the buffer.
 	curCaptureEpoch uint64
+	// mktdataLoss counts, per channel, the market-data datagrams of any instance
+	// of the channel that were lost or will never be classified: a forward gap in
+	// a Sequence Number series, a late datagram quarantined after its era, and a
+	// buffered datagram dropped with an evicted instance. The market-by-price
+	// density rule reads it to tell transport loss from a publisher's skip; see
+	// mbpDensityStatus.
+	mktdataLoss map[uint8]uint64
 	// eraCounts numbers the eras of each channel instance, for Finding.EraIndex.
 	// It is apart from the trackers on purpose: a tracker that is evicted and
 	// comes back starts a fresh series, and its era ordinal (eraPos) restarts and
@@ -324,6 +331,7 @@ func (e *Engine) evictOldestInstance() {
 	}
 	for range oldestPT.drainAll() {
 		e.rep.TransportLoss(oldest.port, oldest.src, 0)
+		e.noteMktdataLoss(oldest.port, oldest.ch)
 	}
 	delete(e.ports, oldest)
 	// The MBO state of the instance spans its three ports, so it goes with the last
@@ -502,6 +510,18 @@ func (e *Engine) ObserveCaptureLoss(n uint64) {
 	// buffer means the group may not have been opened yet when its own loss is
 	// admitted. It reads the counter above against the epoch it opened at
 	// instead — see captureLossSince.
+}
+
+// noteMktdataLoss advances the channel's market-data transport-loss epoch when a
+// market-data datagram of the channel is lost; see mktdataLoss.
+func (e *Engine) noteMktdataLoss(port core.Port, ch uint8) {
+	if port != core.PortMktData {
+		return
+	}
+	if e.mktdataLoss == nil {
+		e.mktdataLoss = make(map[uint8]uint64)
+	}
+	e.mktdataLoss[ch]++
 }
 
 // captureLossSince reports whether the capture has admitted a drop since a
@@ -734,6 +754,7 @@ func (e *Engine) Process(src netip.Addr, f *wire.Frame, port core.Port, sf []wir
 	if res.quarantine {
 		// A late datagram of an era this port left: account as transport loss, never classify.
 		e.rep.TransportLoss(port, src, 0)
+		e.noteMktdataLoss(port, f.Header.ChannelID)
 		return
 	}
 
@@ -926,6 +947,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	if res.gapBefore {
 		pt.taint()
 		e.rep.TransportLoss(port, pt.src, res.missing)
+		e.noteMktdataLoss(port, f.Header.ChannelID)
 	}
 
 	// FRAME.SEND_TS_MONOTONIC: Send Timestamp must be non-decreasing across
