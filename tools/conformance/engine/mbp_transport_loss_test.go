@@ -3,25 +3,28 @@ package engine
 // mbp_transport_loss_test.go — a per-instrument gap behind a lost datagram.
 //
 // A publisher that skips a Per-Instrument Seq still sends its datagrams densely; a
-// lost datagram leaves a hole in the channel's Sequence Number series too. So
-// MBP.DELTA.PERINSTR_DENSITY is a Violation only when no market-data datagram of
-// the channel was lost since the instrument's last dense step. Before this, every
-// lost datagram on the path to a recorder became a MUST finding for each
-// instrument it carried.
+// lost datagram also leaves a gap in its channel instance's Sequence Number
+// series. So MBP.DELTA.PERINSTR_DENSITY is a Violation only when no market-data
+// datagram of the channel was lost since the instrument's last dense step. Before
+// this, every lost datagram on the path to a recorder became a MUST finding for
+// each instrument it carried.
 
 import (
+	"net/netip"
 	"testing"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/wire"
+	wb "github.com/malbeclabs/edge-feed-spec/tools/conformance/wire/wirebuild"
 )
 
-// A hole in the frame series in front of the per-instrument gap: loss, not a skip.
+// A gap in the datagram series in front of the per-instrument gap: loss, not a
+// skip.
 func TestMBPGapBehindALostDatagramIsUnverifiable(t *testing.T) {
 	e, ac, feed := mbpFeeder(t)
 	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
 	feed(mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6)))
-	// Frame 2, carrying Per-Instrument Seq 3, never arrives.
+	// Datagram 2, carrying Per-Instrument Seq 3, never arrives.
 	feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 7)))
 	e.Flush()
 
@@ -37,36 +40,35 @@ func TestMBPGapBehindALostDatagramIsUnverifiable(t *testing.T) {
 	}
 }
 
-// One lost datagram accounts for the first gap of the instrument after it, not for
-// a later skip on a series that was dense in between.
+// One lost datagram accounts for one gap of the instrument. The gap itself spends
+// it, so a second gap right after it, on a dense datagram series, is the
+// publisher's.
 func TestMBPOneLostDatagramExcusesOneGap(t *testing.T) {
 	e, ac, feed := mbpFeeder(t)
 	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
-	// Frame 1 is lost: the gap 1 -> 3 is loss.
+	// Datagram 1 is lost: the gap 1 -> 3 is loss.
 	feed(mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 6)))
-	feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 6)))
-	// A skip on a dense frame series: the publisher's.
-	feed(mbpFrame(core.PortMktData, 4, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(9, 6)))
+	// A skip on a dense datagram series, with no dense step in between.
+	feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(9, 6)))
 	e.Flush()
 
 	if n := len(findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Unverifiable)); n != 1 {
 		t.Errorf("got %d unverifiable finding(s), want 1", n)
 	}
 	if n := len(findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation)); n != 1 {
-		t.Errorf("got %d violation(s), want 1: one lost datagram silenced a later skip", n)
+		t.Errorf("got %d violation(s), want 1: one lost datagram excused two gaps", n)
 	}
 }
 
 // The excuse waits for the instrument the lost datagram broke, however many
-// datagrams later it next changes, and the excuse is spent on each instrument
-// separately.
+// datagrams later it next changes, and it is spent on each instrument separately.
 func TestMBPLostDatagramExcusesEachInstrumentItCouldHaveCarried(t *testing.T) {
 	const other = uint32(2)
 	e, ac, feed := mbpFeeder(t)
 	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
 	feed(mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0,
 		mbpLevelUpdate(other, mbpClearSideBid, mbpActionNew, 1, 1000, 5)))
-	// Frame 2, carrying the next delta of both instruments, is lost.
+	// Datagram 2, carrying the next delta of both instruments, is lost.
 	feed(mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 6)))
 	// Instrument 2 changes again only many datagrams later.
 	seq := uint64(4)
@@ -91,7 +93,7 @@ func TestMBPLossOnAnotherChannelIsNotThisChannelsExcuse(t *testing.T) {
 	e, ac, feed := mbpFeeder(t)
 	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
 	feed(mbpFrame(core.PortMktData, 0, 1, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
-	// Channel 1 loses frame 1.
+	// Channel 1 loses datagram 1.
 	feed(mbpFrame(core.PortMktData, 2, 1, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 5)))
 	// Drained here so that channel 1's gap is classified before channel 0's skip,
 	// whatever the reorder window holds back.
@@ -108,5 +110,110 @@ func TestMBPLossOnAnotherChannelIsNotThisChannelsExcuse(t *testing.T) {
 	}
 	if onZero != 1 {
 		t.Errorf("got %d violation(s) on channel 0, want 1: loss on channel 1 excused it", onZero)
+	}
+}
+
+// A late datagram of an era the channel instance has left is quarantined and
+// never judged. Its deltas belong to the era whose per-instrument state was wiped,
+// so it accounts for no gap in the new era.
+func TestMBPQuarantinedOldEraDatagramIsNotANewEraExcuse(t *testing.T) {
+	e, ac, feed := mbpFeeder(t)
+	feed(mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	e.Flush()
+	// Era 1.
+	feed(mbpFrame(core.PortMktData, 0, 0, 1, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	feed(mbpFrame(core.PortMktData, 1, 0, 1, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6)))
+	e.Flush()
+	// A late datagram of era 0.
+	feed(mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6)))
+	// A skip in era 1 on a dense datagram series.
+	feed(mbpFrame(core.PortMktData, 2, 0, 1, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 7)))
+	e.Flush()
+
+	if n := len(findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation)); n != 1 {
+		t.Errorf("got %d violation(s), want 1: a late old-era datagram excused a new-era skip", n)
+	}
+}
+
+// An eviction is charged to the datagrams that arrive after it, not to one that
+// was already buffered when it happened.
+//
+// Instance B has applied Per-Instrument Seq 1 and buffered 2. Instance A of the
+// same channel has 3 buffered when it is evicted, so 3 is lost. B's 2 is
+// classified after the eviction, but arrived before it: its dense step must not
+// spend the loss, or B's 4, which arrives after the eviction, is graded a skip.
+func TestMBPEvictionIsChargedInArrivalOrder(t *testing.T) {
+	ac := &allCapture{}
+	e := New(Config{Feed: core.FeedMBP, SourceRegistry: stubRegistry{}, ReorderWindow: 4}, ac)
+	send := func(src netip.Addr, s mbpStep) {
+		f, sf := wire.Decode(s.raw, wire.MagicMBP)
+		e.Process(src, f, s.port, sf)
+	}
+	send(srcB, mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	e.Flush()
+	send(srcA, mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0,
+		mbpLevelUpdate(2, mbpClearSideBid, mbpActionNew, 1, 1000, 5)))
+	e.Flush()
+	// A buffers 3 of instrument 1, B buffers 2 of it, and B is now the most recent.
+	send(srcA, mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(3, 7)))
+	send(srcB, mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6)))
+	hb := func(b *wb.Body) { b.U32(0).U64(0).Pad(4) }
+	// Fill the instance map with other channels until A, the least recently seen,
+	// is evicted with 3 still buffered.
+	for i := 0; i < maxChannelInstances; i++ {
+		if _, ok := e.ports[instanceKey{src: srcA, port: core.PortMktData, ch: 0}]; !ok {
+			break
+		}
+		src := netip.AddrFrom4([4]byte{10, 9, byte(i >> 8), byte(i)})
+		send(src, mbpFrame(core.PortRefData, 0, 9, 0, wire.TypeHeartbeat, 16, 0, hb))
+	}
+	if _, ok := e.ports[instanceKey{src: srcA, port: core.PortMktData, ch: 0}]; ok {
+		t.Fatal("instance A was not evicted")
+	}
+	if _, ok := e.ports[instanceKey{src: srcB, port: core.PortMktData, ch: 0}]; !ok {
+		t.Fatal("instance B was evicted too")
+	}
+	// B's 2 is classified now, after the eviction it arrived before. Then B's 4.
+	e.Flush()
+	send(srcB, mbpFrame(core.PortMktData, 2, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 8)))
+	e.Flush()
+
+	if got := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Violation); len(got) != 0 {
+		t.Errorf("a gap the eviction accounts for was graded a Violation: %s", got[0].Detail)
+	}
+	if n := len(findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Unverifiable)); n != 1 {
+		t.Errorf("got %d unverifiable finding(s), want 1", n)
+	}
+}
+
+// The density rule's reason is its own. An idle instance of the channel that
+// still holds captureDirty after an admitted drop must not rename a later network
+// loss to capture_loss once the instrument has spent the capture excuse.
+func TestMBPDensityLossIsNotRenamedByAnIdleInstance(t *testing.T) {
+	ac := &allCapture{}
+	e := New(Config{Feed: core.FeedMBP, SourceRegistry: stubRegistry{}}, ac)
+	send := func(src netip.Addr, s mbpStep) {
+		f, sf := wire.Decode(s.raw, wire.MagicMBP)
+		e.Process(src, f, s.port, sf)
+	}
+	send(srcA, mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(1, 5)))
+	e.Flush()
+	send(srcB, mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeLevelUpdate, 48, 0,
+		mbpLevelUpdate(2, mbpClearSideBid, mbpActionNew, 1, 1000, 5)))
+	e.Flush()
+	e.ObserveCaptureLoss(1)
+	// A's dense step spends the capture excuse. B stays idle and keeps captureDirty.
+	send(srcA, mbpFrame(core.PortMktData, 1, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(2, 6)))
+	// Then the network loses A's datagram 2.
+	send(srcA, mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeLevelUpdate, 48, 0, mbpDelta(4, 7)))
+	e.Flush()
+
+	unver := findingsWithStatus(ac.findings, "MBP.DELTA.PERINSTR_DENSITY", core.Unverifiable)
+	if len(unver) != 1 {
+		t.Fatalf("got %d unverifiable finding(s), want 1", len(unver))
+	}
+	if unver[0].Reason != core.ReasonLoss {
+		t.Errorf("reason %q, want %q: an idle instance pointed the operator at the recorder",
+			unver[0].Reason, core.ReasonLoss)
 	}
 }

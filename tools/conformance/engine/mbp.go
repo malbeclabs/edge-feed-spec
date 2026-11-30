@@ -91,12 +91,11 @@ type mbpInstr struct {
 	// the two, so this instrument's gap is one the drop can account for; equal,
 	// the drop has already been spent on it. See mbpDensityStatus.
 	captureEpoch uint64
-	// lossEpoch is the channel's market-data transport-loss epoch
-	// (Engine.mktdataLoss) as of the last delta that established or advanced this
-	// instrument's numbering. Behind the channel's current epoch, a datagram of the
-	// channel was lost since, which can account for this instrument's next gap.
-	// Spent the same way as captureEpoch. See mbpDensityStatus.
-	lossEpoch uint64
+	// loss holds the channel's market-data loss counters as of the last delta
+	// that established or advanced this instrument's numbering. When the channel
+	// has lost a datagram since, that loss can account for this instrument's next
+	// gap. Spent the same way as captureEpoch. See mbpDensityStatus.
+	loss mbpLossMark
 	// base is the last adopted snapshot's ladder, as of baseK; journal holds every
 	// delta applied since, in arrival order. Together they reconstruct the
 	// consumer's state at any seq in the window.
@@ -165,9 +164,10 @@ func (in *mbpInstr) markHole(top uint64, reason string) {
 
 // accept records that the delta in front of the engine, from src, seeded or
 // advanced the Per-Instrument Seq tracker.
-func (in *mbpInstr) accept(src netip.Addr, captureEpoch, lossEpoch uint64, dense bool) {
+func (in *mbpInstr) accept(src netip.Addr, captureEpoch uint64, loss mbpLossMark, dense bool) {
 	if dense {
-		in.captureEpoch, in.lossEpoch = captureEpoch, lossEpoch
+		in.captureEpoch = captureEpoch
+		in.loss.spend(loss)
 	}
 	in.deltaSrc = src
 	if in.replacedSrc.IsValid() && src != in.replacedSrc && src != in.replacedDeltaSrc {
@@ -273,11 +273,11 @@ func newMBPState() *mbpState {
 // instance first seen after it. Seeding a new tracker at zero instead would hand
 // the excuse to every instrument that appears after any drop — including the
 // whole set rebuilt behind a Reset Count.
-func (s *mbpState) get(k mbpInstrKey, captureEpoch, lossEpoch uint64) *mbpInstr {
+func (s *mbpState) get(k mbpInstrKey, captureEpoch uint64, loss mbpLossMark) *mbpInstr {
 	if in, ok := s.instr[k]; ok {
 		return in
 	}
-	in := &mbpInstr{book: newMBPBook(), captureEpoch: captureEpoch, lossEpoch: lossEpoch}
+	in := &mbpInstr{book: newMBPBook(), captureEpoch: captureEpoch, loss: loss}
 	s.instr[k] = in
 	return in
 }
@@ -390,7 +390,7 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 				continue // MSG.LENGTH_PER_TYPE already fired
 			}
 			k := mbpInstrKey{ch: ch, instrID: levelUpdateInstrumentID(m)}
-			in := e.mbp.get(k, e.curCaptureEpoch, e.mktdataLoss[k.ch])
+			in := e.mbp.get(k, e.curCaptureEpoch, e.mbpLossNow(k.ch))
 			qty := levelUpdateQuantity(m)
 			action := levelUpdateAction(m)
 
@@ -421,7 +421,7 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 				continue
 			}
 			k := mbpInstrKey{ch: ch, instrID: bookClearInstrumentID(m)}
-			in := e.mbp.get(k, e.curCaptureEpoch, e.mktdataLoss[k.ch])
+			in := e.mbp.get(k, e.curCaptureEpoch, e.mbpLossNow(k.ch))
 			side, scope := bookClearClearSide(m), bookClearScope(m)
 
 			// One price cannot bound both sides, so `Scope = 1` with
@@ -455,7 +455,7 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 				continue
 			}
 			k := mbpInstrKey{ch: ch, instrID: instrResetInstrumentID(m)}
-			in := e.mbp.get(k, e.curCaptureEpoch, e.mktdataLoss[k.ch])
+			in := e.mbp.get(k, e.curCaptureEpoch, e.mbpLossNow(k.ch))
 			// The reset discards level state and requires a recovery snapshot
 			// before deltas resume, so the reconstruction restarts from there.
 			in.restart()
@@ -541,7 +541,7 @@ func (e *Engine) checkMBPSeq(in *mbpInstr, k mbpInstrKey, got uint32, seq uint64
 		// journal.
 		in.lastSeq, in.lastSeqSet = got, true
 		in.markHole(uint64(got), core.ReasonColdStart)
-		in.accept(e.curSrc, e.curCaptureEpoch, e.mktdataLoss[k.ch], true)
+		in.accept(e.curSrc, e.curCaptureEpoch, e.mbpLossNow(k.ch), true)
 		return true
 	}
 
@@ -572,7 +572,7 @@ func (e *Engine) checkMBPSeq(in *mbpInstr, k mbpInstrKey, got uint32, seq uint64
 		// survived whatever the capture admitted losing, so the excuse below is
 		// spent rather than held for a gap this drop cannot have caused.
 		in.lastSeq = got
-		in.accept(e.curSrc, e.curCaptureEpoch, e.mktdataLoss[k.ch], true)
+		in.accept(e.curSrc, e.curCaptureEpoch, e.mbpLossNow(k.ch), true)
 		return true
 	case got > in.lastSeq+1:
 		// A forward gap. Publishers MUST emit densely, but loss is
@@ -582,13 +582,13 @@ func (e *Engine) checkMBPSeq(in *mbpInstr, k mbpInstrKey, got uint32, seq uint64
 		// the number actually on the wire: the following delta is dense against
 		// *this* one, not against the number the gap skipped.
 		st, reason := e.mbpDensityStatus(in, k.ch)
-		e.Emit("MBP.DELTA.PERINSTR_DENSITY", st, core.PortMktData, seq, ch, k.instrID,
+		e.emitOwnReason("MBP.DELTA.PERINSTR_DENSITY", st, core.PortMktData, seq, ch, k.instrID,
 			fmt.Sprintf("Per-Instrument Seq jumped %d -> %d (expected %d)", in.lastSeq, got, in.lastSeq+1),
 			reason)
 		in.gapped = true
 		in.markHole(uint64(got), core.ReasonLoss)
 		in.lastSeq = got
-		in.accept(e.curSrc, e.curCaptureEpoch, e.mktdataLoss[k.ch], false)
+		in.accept(e.curSrc, e.curCaptureEpoch, e.mbpLossNow(k.ch), false)
 		return true
 	default:
 		// `<= lastSeq` is a duplicate or a late message, which is exactly what the
@@ -629,40 +629,47 @@ func (e *Engine) mbpGroupStatus(ch uint8, open *mbpOpenSnap) core.Status {
 // mbpDensityStatus grades a per-instrument sequence gap.
 //
 // At this layer a publisher's skip and a lost datagram look the same. What tells
-// them apart is the channel's own Sequence Number series: a publisher that skips
-// a Per-Instrument Seq still sends its datagrams densely, while a lost datagram
-// leaves a gap in that series too. So a per-instrument gap is a Violation only
-// when no datagram of the channel's market data went missing since the
-// instrument's last dense step. Otherwise it is Unverifiable: the missing
-// datagram could have carried the missing deltas, and a conformance tool must not
-// report ordinary transport loss as publisher misconduct. One lost datagram
-// breaks the chain of every instrument it carried, so grading those gaps turned
-// each loss on the path to a recorder into several MUST findings.
+// them apart is the Sequence Number series of the channel instances: a publisher
+// that skips a Per-Instrument Seq still sends its datagrams densely, while a lost
+// datagram also leaves a gap in its channel instance's Sequence Number series. So
+// a per-instrument gap is a Violation only when no market-data datagram of the
+// channel went missing since the instrument's last dense step. Otherwise it is
+// Unverifiable: the missing datagram could have carried the missing deltas, and a
+// conformance tool must not report ordinary transport loss as publisher
+// misconduct. One lost datagram breaks the chain of every instrument it carried,
+// so grading those gaps turned each loss on the path to a recorder into several
+// MUST findings.
 //
 // Two kinds of loss are told apart. Admitted capture loss (captureEpoch) means the
 // recorder failed to write datagrams it received, so the gap belongs to the
-// archive; its reason is capture_loss. Transport loss (lossEpoch) means the
-// datagrams never arrived, or arrived past the reorder window; its reason is loss.
+// archive; its reason is capture_loss. Transport loss (the loss counters) means
+// the datagrams never arrived, or were dropped with an evicted instance; its
+// reason is loss. The reason is final: emitOwnReason keeps emit from renaming it
+// from the channel-wide captureDirty flag.
 //
 // **The excuse is per instrument and it is spent once.** A drop can account for
 // the first gap each chain shows after it, and for nothing after that: the chain
 // is proven intact again the moment the instrument takes one dense step. Gating
 // on the port-wide window instead read every later gap in the era as loss, which
-// silences a MUST rule for the rest of the era on one drop. The frame series going
-// dense again is not the bound either, because an instrument that changes once a
-// minute shows the break hundreds of datagrams after the drop that caused it.
+// silences a MUST rule for the rest of the era on one drop. The datagram series
+// going dense again is not the bound either, because an instrument that changes
+// once a minute shows the break hundreds of datagrams after the drop that caused
+// it.
 //
-// **Per channel, not per instance.** The per-instrument state is keyed by channel,
-// and a delta any instance of the channel carried can continue an instrument's
-// series, so a drop on any instance of the channel can account for its gap.
+// **Per channel, not per channel instance.** The per-instrument state is keyed by
+// channel, and a delta any instance of the channel carried can continue an
+// instrument's series, so a drop on any instance of the channel can account for
+// its gap.
 //
-// Consuming both epochs here rather than in the caller keeps the two halves of
-// the decision (who owns this gap, and that nobody may own the next one) where
-// they can only be read together.
+// Spending both here rather than in the caller keeps the two halves of the
+// decision (who owns this gap, and that nobody may own the next one) where they
+// can only be read together.
 func (e *Engine) mbpDensityStatus(in *mbpInstr, ch uint8) (core.Status, string) {
+	now := e.mbpLossNow(ch)
 	captured := in.captureEpoch != e.curCaptureEpoch
-	lost := in.lossEpoch != e.mktdataLoss[ch]
-	in.captureEpoch, in.lossEpoch = e.curCaptureEpoch, e.mktdataLoss[ch]
+	lost := in.loss.behind(now)
+	in.captureEpoch = e.curCaptureEpoch
+	in.loss.spend(now)
 	switch {
 	case captured:
 		return core.Unverifiable, core.ReasonCaptureLoss
@@ -670,6 +677,37 @@ func (e *Engine) mbpDensityStatus(in *mbpInstr, ch uint8) (core.Status, string) 
 		return core.Unverifiable, core.ReasonLoss
 	}
 	return core.Violation, ""
+}
+
+// mbpLossMark is a channel's market-data loss counters as one datagram sees them.
+//
+// gaps is Engine.mktdataGaps, which advances in classification order, as the
+// rules run. evicted is the value of Engine.mktdataEvicted the datagram arrived
+// at. Evictions happen at arrival, and a datagram buffered before an eviction is
+// classified after it, so the current counter would charge that datagram with a
+// loss that happened after it arrived. Stamped values are not monotonic in
+// classification order across instances, so evicted is compared with > and
+// spent with max.
+type mbpLossMark struct {
+	gaps, evicted uint64
+}
+
+// mbpLossNow returns the channel's loss counters for the datagram in front of
+// the engine.
+func (e *Engine) mbpLossNow(ch uint8) mbpLossMark {
+	return mbpLossMark{gaps: e.mktdataGaps[ch], evicted: e.curMktdataEvicted}
+}
+
+// behind reports whether the channel lost a market-data datagram after m was
+// recorded.
+func (m mbpLossMark) behind(now mbpLossMark) bool {
+	return now.gaps != m.gaps || now.evicted > m.evicted
+}
+
+// spend records now, so a loss before it accounts for no later gap.
+func (m *mbpLossMark) spend(now mbpLossMark) {
+	m.gaps = now.gaps
+	m.evicted = max(m.evicted, now.evicted)
 }
 
 // mbpReason renders the bounded metric reason that pairs with the status above.
@@ -880,7 +918,7 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	e.passed("MBP.SNAP.GROUP_STRUCTURE", core.PortSnapshot, seq, ch, open.key.instrID,
 		fmt.Sprintf("group (Snapshot ID %d) well-formed: %d level(s) between Begin and End", open.snapID, open.count))
 
-	in := e.mbp.get(open.key, e.curCaptureEpoch, e.mktdataLoss[open.key.ch])
+	in := e.mbp.get(open.key, e.curCaptureEpoch, e.mbpLossNow(open.key.ch))
 	// A group behind the adopted baseline from another address is a new session, not
 	// a late group. A group at or past the baseline from another address is either
 	// a lease move or a new session whose deltas this engine has not yet classified,

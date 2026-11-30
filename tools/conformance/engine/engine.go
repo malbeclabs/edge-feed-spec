@@ -96,13 +96,19 @@ type Engine struct {
 	// rather than captureLossEpoch: they run inside classify, where the engine's
 	// own counter may already have moved on for frames still in the buffer.
 	curCaptureEpoch uint64
-	// mktdataLoss counts, per channel, the market-data datagrams of any instance
-	// of the channel that were lost or will never be classified: a forward gap in
-	// a Sequence Number series, a late datagram quarantined after its era, and a
-	// buffered datagram dropped with an evicted instance. The market-by-price
-	// density rule reads it to tell transport loss from a publisher's skip; see
-	// mbpDensityStatus.
-	mktdataLoss map[uint8]uint64
+	// mktdataGaps counts, per channel, the forward gaps in the market-data
+	// Sequence Number series of any instance of the channel. It advances in
+	// classification order, when the datagram after the gap is classified.
+	// mktdataEvicted counts, per channel, the evictions that dropped buffered
+	// market-data datagrams of an instance of the channel. It advances at
+	// arrival, so each datagram carries the value it arrived at
+	// (intakeTuple.mktdataEvicted) and is judged against that, the way
+	// captureEpoch is. curMktdataEvicted is that value for the datagram in front
+	// of the engine. The market-by-price density rule reads these loss counters
+	// to tell transport loss from a publisher's skip; see mbpDensityStatus.
+	mktdataGaps       map[uint8]uint64
+	mktdataEvicted    map[uint8]uint64
+	curMktdataEvicted uint64
 	// eraCounts numbers the eras of each channel instance, for Finding.EraIndex.
 	// It is apart from the trackers on purpose: a tracker that is evicted and
 	// comes back starts a fresh series, and its era ordinal (eraPos) restarts and
@@ -132,12 +138,14 @@ func New(cfg Config, rep report.Reporter) *Engine {
 		cfg.ReorderWindow = 8
 	}
 	return &Engine{
-		cfg:        cfg,
-		rep:        rep,
-		now:        time.Now,
-		ports:      make(map[instanceKey]*portTracker),
-		sessionEnd: make(map[refdataKey]struct{}),
-		eraCounts:  make(map[instanceKey]*eraCount),
+		cfg:            cfg,
+		rep:            rep,
+		now:            time.Now,
+		ports:          make(map[instanceKey]*portTracker),
+		sessionEnd:     make(map[refdataKey]struct{}),
+		eraCounts:      make(map[instanceKey]*eraCount),
+		mktdataGaps:    make(map[uint8]uint64),
+		mktdataEvicted: make(map[uint8]uint64),
 	}
 }
 
@@ -198,6 +206,23 @@ func (e *Engine) emitNoInstrument(ruleID string, st core.Status, port core.Port,
 }
 
 func (e *Engine) emit(ruleID string, st core.Status, port core.Port, seq uint64, ch uint8, inst uint32, noInst bool, detail string, reason ...string) {
+	var rsn string
+	if len(reason) > 0 {
+		rsn = reason[0]
+	}
+	e.emitReason(ruleID, st, port, seq, ch, inst, noInst, detail, rsn, false)
+}
+
+// emitOwnReason emits a finding whose reason the rule has already resolved, so
+// emit does not rename its `loss` to `capture_loss`. The market-by-price density
+// rule tells the two apart per instrument (mbpDensityStatus). The channel-wide
+// captureDirty flag can still be set by another instance of the channel, and
+// would point an operator at the recorder for loss the network caused.
+func (e *Engine) emitOwnReason(ruleID string, st core.Status, port core.Port, seq uint64, ch uint8, inst uint32, detail, reason string) {
+	e.emitReason(ruleID, st, port, seq, ch, inst, false, detail, reason, true)
+}
+
+func (e *Engine) emitReason(ruleID string, st core.Status, port core.Port, seq uint64, ch uint8, inst uint32, noInst bool, detail, rsn string, ownReason bool) {
 	meta, ok := core.Lookup(ruleID)
 	if !ok {
 		panic("unknown rule id: " + ruleID)
@@ -215,10 +240,6 @@ func (e *Engine) emit(ruleID string, st core.Status, port core.Port, seq uint64,
 	if e.curUnknownSchema && !envelopeRules[ruleID] {
 		downgrade()
 	}
-	var rsn string
-	if len(reason) > 0 {
-		rsn = reason[0]
-	}
 	// Name the owner of the loss. Every gated rule reports ReasonLoss for "a
 	// datagram that could have carried what I needed is missing", and on a replay
 	// that datagram may be one the recorder admits it never wrote (see
@@ -227,7 +248,7 @@ func (e *Engine) emit(ruleID string, st core.Status, port core.Port, seq uint64,
 	// the rules cannot each make the call — the taint is on the window, not on the
 	// individual gap. Substituting here, at the one point every finding passes
 	// through, keeps that knowledge in one place.
-	if st == core.Unverifiable && rsn == core.ReasonLoss && e.captureDirtyOn(port, ch) {
+	if !ownReason && st == core.Unverifiable && rsn == core.ReasonLoss && e.captureDirtyOn(port, ch) {
 		rsn = core.ReasonCaptureLoss
 	}
 	// The address travels only for rules whose subject IS one path's view of the
@@ -329,9 +350,13 @@ func (e *Engine) evictOldestInstance() {
 	if oldest.port == core.PortRefData && e.refdata != nil {
 		e.refdata.drop(refdataKey{src: oldest.src, ch: oldest.ch})
 	}
+	dropped := false
 	for range oldestPT.drainAll() {
 		e.rep.TransportLoss(oldest.port, oldest.src, 0)
-		e.noteMktdataLoss(oldest.port, oldest.ch)
+		dropped = true
+	}
+	if dropped && oldest.port == core.PortMktData {
+		e.mktdataEvicted[oldest.ch]++
 	}
 	delete(e.ports, oldest)
 	// The MBO state of the instance spans its three ports, so it goes with the last
@@ -510,18 +535,6 @@ func (e *Engine) ObserveCaptureLoss(n uint64) {
 	// buffer means the group may not have been opened yet when its own loss is
 	// admitted. It reads the counter above against the epoch it opened at
 	// instead — see captureLossSince.
-}
-
-// noteMktdataLoss advances the channel's market-data transport-loss epoch when a
-// market-data datagram of the channel is lost; see mktdataLoss.
-func (e *Engine) noteMktdataLoss(port core.Port, ch uint8) {
-	if port != core.PortMktData {
-		return
-	}
-	if e.mktdataLoss == nil {
-		e.mktdataLoss = make(map[uint8]uint64)
-	}
-	e.mktdataLoss[ch]++
 }
 
 // captureLossSince reports whether the capture has admitted a drop since a
@@ -748,13 +761,13 @@ func (e *Engine) Process(src netip.Addr, f *wire.Frame, port core.Port, sf []wir
 		pt.lastArrivalSendTS = f.Header.SendTS
 		pt.lastArrivalSendTSSet = true
 	}
-	tuple := intakeTuple{frame: f, port: port, structFindings: sf, captureEpoch: e.captureLossEpoch}
+	tuple := intakeTuple{frame: f, port: port, structFindings: sf, captureEpoch: e.captureLossEpoch,
+		mktdataEvicted: e.mktdataEvicted[f.Header.ChannelID]}
 
 	res := pt.enqueue(tuple, e.cfg.ReorderWindow)
 	if res.quarantine {
 		// A late datagram of an era this port left: account as transport loss, never classify.
 		e.rep.TransportLoss(port, src, 0)
-		e.noteMktdataLoss(port, f.Header.ChannelID)
 		return
 	}
 
@@ -913,6 +926,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	// frame behind it, not to this one.
 	pt.captureDirty = item.tuple.captureEpoch > pt.captureEpochSeen
 	e.curCaptureEpoch = item.tuple.captureEpoch
+	e.curMktdataEvicted = item.tuple.mktdataEvicted
 	e.curEraOrderID, e.curEraPos = pt.order.id, pt.eraPos
 
 	// Channel-wide reset bookkeeping for MBP, driven by every accepted frame on any
@@ -947,7 +961,9 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	if res.gapBefore {
 		pt.taint()
 		e.rep.TransportLoss(port, pt.src, res.missing)
-		e.noteMktdataLoss(port, f.Header.ChannelID)
+		if port == core.PortMktData {
+			e.mktdataGaps[f.Header.ChannelID]++
+		}
 	}
 
 	// FRAME.SEND_TS_MONOTONIC: Send Timestamp must be non-decreasing across

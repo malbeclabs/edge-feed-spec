@@ -47,13 +47,13 @@ func findingsWithStatus(fs []core.Finding, rule string, st core.Status) []core.F
 
 // --- MBP.DELTA.PERINSTR_DENSITY, the rule the loss amplifies through ---
 
-// A per-instrument gap on a channel whose frame series is dense is the publisher's
-// skip, and is reported. A gap behind a hole in the frame series is loss
+// A per-instrument gap on a channel instance whose datagram series is dense is the
+// publisher's skip, and is reported. A gap behind a hole in that series is loss
 // (mbp_transport_loss_test.go), and a gap the capture admits it caused belongs to
 // the archive: the file says the recorder failed to write datagrams in this
 // window, so the missing numbers are not the publisher's.
 func TestAdmittedCaptureLossIsNotAPublisherGap(t *testing.T) {
-	// The control: a skip on a dense frame series, with nothing admitting loss.
+	// The control: a skip on a dense datagram series, with nothing admitting loss.
 	// This is the behaviour the change must leave alone: a publisher that skips a
 	// number is still reported.
 	t.Run("unadmitted gap stays a violation", func(t *testing.T) {
