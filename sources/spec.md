@@ -8,7 +8,7 @@ A Source ID identifies the **matching engine** whose activity the message descri
 
 **One exception: a second interface.** An engine holds a second ID where a publisher reads it through a different interface of the venue, and the two interfaces differ in the fields that a subscriber orders or deduplicates messages on, such as `Source Timestamp` or `Venue Update ID`, so that copies under one ID could not be arbitrated against each other. Other differences between two interfaces, such as an extra field, a different precision or a different latency, do not qualify. Each such ID names the engine and the interface, and its section says what the interface does not carry. Two such IDs describe the same books and the same instruments. A subscriber MUST NOT merge their messages as copies by `Source ID`, and MUST NOT read them as two engines. ID `10` is the only use of this exception, and its section gives the case.
 
-This document specifies version **1.8.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
+This document specifies version **1.9.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
 ## Reserved Ranges
 
@@ -23,7 +23,7 @@ This document specifies version **1.8.0**: the reserved ranges, the current assi
 
 | ID | Name | Code | Venue | Kind | Notes |
 |----|------|------|-------|------|-------|
-| `1` | Hyperliquid | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | Currently stamped on the venue's native perps and on its HIP-3 builder-deployed DEXes alike. Each builder DEX is a separate matching engine and takes its own ID; this row narrows to the native perps once the ID `1` publishers filter, and records the current state until then. See `7`, `11` and `12`. |
+| `1` | Hyperliquid | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | Currently stamped on the venue's native perps and on its HIP-3 builder-deployed DEXes alike. Each builder DEX is a separate matching engine and takes its own ID; this row narrows to the native perps once the ID `1` publishers filter, and records the current state until then. See `7`, `11` and `12`. Spot is a separate matching engine at this venue and holds ID `13`. |
 | `2` | Phoenix | `PHOENIX` | Phoenix | Perpetual DEX | |
 | `3` | Kalshi | `KALSHI` | Kalshi | Perpetual Futures, Prediction Market | Registered under the codename `Lashay` until the venue launched. Carries two matching engines and is due to split; see below. |
 | `4` | Setai Financials | `SETAI_FINANCIALS` | Setai | Futures | Interface versioned separately from `5`. |
@@ -35,6 +35,7 @@ This document specifies version **1.8.0**: the reserved ranges, the current assi
 | `10` | Binance Spot, JSON Interface | `BINANCE` | Binance | Spot | The engine that holds ID `8`, read through its keyless JSON interface. A second interface, not a second engine; see below. Shares ID `6`'s `Code`. |
 | `11` | EntropyIO | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | HIP-3 builder-deployed DEX. Matches the `io:`-prefixed perps, a set disjoint from ID `1`'s native perps and from the sets of IDs `7` and `12`. Shares ID `1`'s `Code`. See below. |
 | `12` | Paragon | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | HIP-3 builder-deployed DEX. Matches the `para:`-prefixed perps, a set disjoint from ID `1`'s native perps and from the sets of IDs `7` and `11`. Shares ID `1`'s `Code`. See below. |
+| `13` | Hyperliquid Spot | `HYPERLIQUID` | Hyperliquid | Spot | The spot matching engine at the venue that holds ID `1`. Different order-matching rules. Shares ID `1`'s `Code`. See below. |
 
 `Code` is the machine-readable short name **for the venue**. It matches the `Venue` column and takes the same name TradingView uses. Uppercase, never an abbreviation, each space and hyphen a single underscore.
 
@@ -142,6 +143,18 @@ Until the ID `1` publishers filter, an `io:` or `para:` instrument is on the wir
 
 No publisher stamps these IDs today. Which instruments a publisher carries under each is a deployment concern and out of scope here.
 
+### ID `13` is the spot engine at the venue that holds IDs `1`, `7`, `11` and `12`
+
+This ID is distinct from ID `1` under the **first** half of the engine rule: the order-matching rules differ. The spot engine matches an exchange of two tokens, and settles it at the match. The engine that holds ID `1` matches margined perpetual contracts, with funding payments and liquidation. IDs `7`, `11` and `12` also match perpetual contracts, so the same rule separates this ID from them. This is the same basis as ID `8`, the spot engine at the venue that holds ID `6`.
+
+The assignment does **not** rest on the second half of the rule. A spot pair and a perpetual contract can have the same base token: the venue lists the pair of HYPE against USDC as `@107`, and the perpetual contract on HYPE as `HYPE`. They are different instruments with separate books, matched by separate engines. Each has its own `Instrument ID`, and its own `Source ID` when a publisher stamps ID `13`.
+
+On 1 December 2026 the venue API listed 359 spot pairs over 523 tokens. 342 pairs had the quote token USDC, 11 had USDH, 5 had USDT0 and 1 had USDE. 123 pairs had traded volume in the previous 24 hours. On the same date the engine that holds ID `1` listed 235 bare-symbol perps, 179 of them live.
+
+`Name` is `Hyperliquid Spot`. It says spot and nothing narrower, because the engine matches every spot pair whatever the quote token. `Code` is `HYPERLIQUID`, which ID `1` already carries, under the rule that a `Code` names the venue.
+
+No publisher stamps a spot pair under ID `1`, so this ID does not overlap with ID `1`. No publisher stamps this ID today. Which instruments a publisher carries under it is a deployment concern and out of scope here.
+
 ## Adding a New Source ID
 
 To request a new Source ID, open a pull request against this file that:
@@ -160,6 +173,8 @@ Assigning a new Source ID is an additive change and is therefore a **MINOR** rel
 Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version only adds IDs it has not seen. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine rather than an error, exactly as if they were running against an older copy of this registry.
 
 ### Changes
+
+**1.9.0** — assigned Source ID `13` to the spot matching engine at Hyperliquid (`Hyperliquid Spot`). It shares ID `1`'s `Code`. Distinct from ID `1` under the first half of the engine rule, as ID `8` is from ID `6`: spot matches an exchange of two tokens settled at the match, and ID `1` matches margined perpetual contracts with funding and liquidation. No publisher stamps a spot pair under ID `1`, so the IDs do not overlap. Updated ID `1`'s row to point to the new ID. No existing assignment changed.
 
 **1.8.0** — assigned Source ID `11` to the `io` builder DEX at Hyperliquid (`EntropyIO`) and ID `12` to the `para` builder DEX (`Paragon`). Both share ID `1`'s `Code`. Both are distinct from IDs `1` and `7` under the second half of the engine rule alone, as ID `7` is. Recorded that instruments on the same underlying at different builder DEXes are separate instruments. Recorded that `io:` and `para:` instruments are on the wire under ID `1` until its publishers filter, and that both IDs overlap with ID `1` if a publisher stamps them before then. Updated ID `1`'s and ID `7`'s rows, and ID `7`'s section, which recorded the other builder DEXes as unclaimed. No existing assignment changed.
 
