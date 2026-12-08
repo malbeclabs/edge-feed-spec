@@ -143,8 +143,9 @@ type snapGap struct {
 	capture  bool
 }
 
-// maxSnapGaps bounds the gaps of one era. Past it the two oldest merge into one
-// span, which can only make more verdicts unverifiable.
+// maxSnapGaps bounds the gaps of one era. Past it the two neighboring gaps with
+// the shortest loss-free stretch between them merge into one span, which can only
+// make more verdicts unverifiable (gapSet.add).
 const maxSnapGaps = 1024
 
 // snapOpen is the market-by-price group in flight on one instance.
@@ -264,8 +265,15 @@ type gapSet struct {
 }
 
 // add adds n, merged with every gap it overlaps or touches. Past maxSnapGaps the
-// two oldest gaps merge into one closed span, which can only make more verdicts
-// unverifiable.
+// two neighboring gaps with the shortest loss-free stretch between them merge into
+// one closed span, which can only make more verdicts unverifiable.
+//
+// The shortest stretch, not the oldest pair. A merge loses the loss-free stretch
+// between the two gaps, and a verdict reads only a stretch longer than the cycle.
+// The shortest stretch is the one least likely to be such a stretch: when the
+// gaps come closer together than the cycle, the merge changes no verdict. A merge
+// of the oldest pair lost a long silence early in the era as soon as many gaps
+// came later. Ties merge the older pair.
 func (s *gapSet) add(n snapGap) {
 	if n.from > n.to {
 		n.from, n.to = n.to, n.from
@@ -279,9 +287,15 @@ func (s *gapSet) add(n snapGap) {
 	}
 	s.g = slices.Replace(s.g, i, j, n)
 	if len(s.g) > maxSnapGaps {
-		a, b := s.g[0], s.g[1]
-		s.g[1] = snapGap{from: a.from, to: b.to, capture: a.capture || b.capture}
-		s.g = slices.Delete(s.g, 0, 1)
+		k := 0
+		for i := 1; i+1 < len(s.g); i++ {
+			if s.g[i+1].from-s.g[i].to < s.g[k+1].from-s.g[k].to {
+				k = i
+			}
+		}
+		a, b := s.g[k], s.g[k+1]
+		s.g[k+1] = snapGap{from: a.from, to: b.to, capture: a.capture || b.capture}
+		s.g = slices.Delete(s.g, k, k+1)
 	}
 }
 

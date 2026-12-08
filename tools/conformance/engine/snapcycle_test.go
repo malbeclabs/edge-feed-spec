@@ -1283,3 +1283,85 @@ func TestSnapCycleSilentEraBeforeRestarts(t *testing.T) {
 		})
 	}
 }
+
+// A long silence early in the era stays a violation however many gaps come
+// later. Instrument 1 gets snapshots at 1 s and 5 s, then no more. There is one
+// gap at 8 s, no loss to 500 s, then a gap every 2 s. Past maxSnapGaps a merge of
+// the two oldest gaps covered the loss-free stretch from 8 s to 500 s, and the
+// violation became unverifiable. A merge of the shortest stretch keeps it.
+func TestSnapCycleEarlySilenceSurvivesManyLaterGaps(t *testing.T) {
+	for _, kind := range []string{"sequence", "capture"} {
+		for _, later := range []int{1000, 1100} {
+			t.Run(fmt.Sprintf("%s/later=%d", kind, later), func(t *testing.T) {
+				c := newCycleTape(t, core.FeedMBP, cycleTest)
+				c.publish(0, 1, 1, 2)
+				lose := func() {
+					if kind == "sequence" {
+						c.skip(srcA, core.PortSnapshot)
+					} else {
+						c.e.ObserveCaptureLoss(1)
+					}
+				}
+				c.snapAt(1, 1, 1)
+				c.snapAt(5, 1, 1)
+				// Instrument 2 carries the snapshot port, every 1 s. A loss every
+				// 2 s leaves a 1 s loss-free stretch between two gaps, so the gaps
+				// stay apart and count toward maxSnapGaps.
+				end := 500 + 2*later
+				for ts := 0; ts <= end+2; ts++ {
+					if ts == 8 || (ts >= 500 && ts < end && ts%2 == 0) {
+						lose()
+					}
+					c.mktdata(float64(ts))
+					c.snapAt(float64(ts), 2, 1)
+				}
+				var viol, unver int
+				for _, f := range c.end() {
+					if f.InstrumentID != 1 {
+						continue
+					}
+					switch f.Status {
+					case core.Violation:
+						viol++
+					case core.Unverifiable:
+						unver++
+						t.Logf("  unverifiable (%s): %s", f.Reason, f.Detail)
+					}
+				}
+				if viol != 1 || unver != 0 {
+					t.Errorf("a 492 s loss-free silence before %d later gaps: %d violation(s), %d unverifiable; want 1 and 0", later, viol, unver)
+				}
+			})
+		}
+	}
+}
+
+// Past maxSnapGaps, the two neighboring gaps with the shortest loss-free stretch
+// between them merge, not the two oldest.
+func TestGapSetMergesTheShortestStretch(t *testing.T) {
+	var s gapSet
+	// Gap 0 is far from gap 1. Every other stretch is 10, except one of 5.
+	s.add(snapGap{from: 0, to: 1})
+	at := uint64(1000)
+	for i := 0; i < maxSnapGaps-1; i++ {
+		s.add(snapGap{from: at, to: at + 1})
+		if i == 500 {
+			at += 6
+		} else {
+			at += 11
+		}
+	}
+	if len(s.g) != maxSnapGaps {
+		t.Fatalf("got %d gaps before the cap, want %d", len(s.g), maxSnapGaps)
+	}
+	s.add(snapGap{from: at, to: at + 1})
+	if len(s.g) != maxSnapGaps {
+		t.Fatalf("got %d gaps past the cap, want %d", len(s.g), maxSnapGaps)
+	}
+	if s.g[0] != (snapGap{from: 0, to: 1}) {
+		t.Errorf("the oldest gap merged: %+v; the stretch after it is the longest", s.g[0])
+	}
+	if g := s.g[501]; g.to-g.from != 7 {
+		t.Errorf("gap 501 is %+v; want the pair with the 5-long stretch merged into one 7-long span", g)
+	}
+}
