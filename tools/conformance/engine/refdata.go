@@ -393,6 +393,7 @@ func (rs *refdataState) drop(k refdataKey) {
 	}
 	rs.e.decideNeverReachesReady(k, s, 0, true, true)
 	rs.e.dropUnknown(s)
+	rs.e.snapCycleDropSet(k)
 	delete(rs.channels, k)
 	delete(rs.e.sessionEnd, k)
 }

@@ -135,6 +135,10 @@ type Engine struct {
 	// Timestamp range of its datagrams on all ports in each era. It is the
 	// window of the snapshot cycle rules. See snapCycleTouch.
 	snapClocks map[refdataKey]*snapClock
+	// snapResets holds, per publisher (source IP address, Channel ID), the
+	// InstrumentResets of its current era whose recovery snapshot has not been
+	// judged. See snapCycleReset.
+	snapResets map[refdataKey]*snapResetState
 	// snapPass holds the observed pass time of each snapshot-port channel
 	// instance, for the rule report. See SnapshotPasses.
 	snapPass map[instanceKey]*passSampler
@@ -1069,6 +1073,8 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		case core.FeedMBP:
 			e.checkMBP(f, f.Header.ChannelID)
 		}
+		// Snapshot groups that waited for this point of the series can be judged.
+		e.snapCycleMktdata(f.Header.ChannelID)
 	}
 
 	// The snapshot cycle rules read the Send Timestamp and the loss marks of every

@@ -802,7 +802,7 @@ func (e *Engine) checkMBO(f *wire.Frame, ch uint8, corrupt bool) {
 			e.mbo.onInstrumentReset(ch, instrID, newAnchor, frameSeq)
 			// The recovery snapshot is out of cycle: SNAP.CYCLE_PERIOD does not
 			// count it as a periodic one.
-			e.snapCycleReset(ch, instrID, newAnchor)
+			e.snapCycleReset(ch, instrID, newAnchor, f.Header.SendTS)
 
 		case wire.TypeBatchBoundary:
 			if m.Length != expectedMsgLen(e.cfg.Feed, f.Header.SchemaVersion, m.Type) {

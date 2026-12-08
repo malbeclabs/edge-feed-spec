@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"time"
@@ -60,10 +61,12 @@ import (
 //
 // **What stops a verdict.**
 //
-//   - Loss on the snapshot port of the instance (portTracker.taints) between the
-//     two ends of an interval or a tail: a lost datagram can have carried the
-//     snapshot that was due. Reason loss, or capture_loss when the capture admits
-//     the drop.
+//   - Loss on the snapshot port of the instance between the two ends of an
+//     interval, a head or a tail: a lost datagram can have carried the snapshot
+//     that was due. Reason loss, or capture_loss when the capture admits the
+//     drop. Each gap is kept as the span of Send Timestamps that the lost
+//     datagrams can be in (snapGap), so loss outside the span judged, before an
+//     instrument's clock started or after an interval closed, stops nothing.
 //   - No published set for the channel: a tail can then belong to an instrument
 //     that left the set, so it is unverifiable/cold_start. An interval between
 //     two periodic snapshots is still judged, because the publisher snapshotted
@@ -77,6 +80,18 @@ import (
 // with a later Anchor Seq is periodic, and it also ends the wait for the recovery
 // snapshot: the recovery snapshot can be lost, and the spec's subscriber does the
 // same.
+//
+// The InstrumentReset travels on mktdata, whose reorder buffer drains
+// independently of the snapshot port's, so the recovery snapshot can complete
+// first. A completed group therefore waits until the publisher's mktdata series
+// reaches its Anchor Seq (snapDone). The resets are kept per publisher and era,
+// not on the snapshot-port state, so a reset before the first snapshot-port
+// datagram counts.
+//
+// **The published set is the publisher's and the era's.** It is kept per refdata
+// instance (source IP address, Channel ID) and era, and dropped with its
+// reference-data state. An instrument outside a known set owes no snapshot, so
+// its groups start no clock.
 //
 // **An era change starts a new window.** Snapshot ID, Anchor Seq and the
 // published set all belong to the era. The old era's tails are judged against
@@ -96,11 +111,59 @@ type snapCycleState struct {
 	endSeq                 uint64
 	// cur is the Send Timestamp of the datagram in front of the engine.
 	cur uint64
-	// startTaints and startCaptureEpoch are the loss marks at the first datagram.
-	startTaints       uint64
-	startCaptureEpoch uint64
-	instr             map[uint32]*snapCycleInstr
+	// taints and captureLossCount are the loss marks of the last datagram
+	// observed: portTracker.taints and the capture-loss count stamped on it.
+	// A change at the next datagram is a gap between the two (see gaps).
+	// captureLossNow is the engine's capture-loss count when it was classified:
+	// each admitted drop also adds one to taints, when it arrives and not where
+	// the datagrams it lost were, so snapCycleObserve takes those out.
+	taints           uint64
+	captureLossCount uint64
+	captureLossNow   uint64
+	// gaps holds the spans of Send Timestamps in which the snapshot port lost
+	// datagrams, in order. See snapCycleLossIn.
+	gaps []snapGap
+	// open is the snapshot group in flight on this instance, for the
+	// market-by-price feed. The engine's own open group is keyed by channel and
+	// shared by every publisher of it, so it cannot say which publisher
+	// completed a group.
+	open    snapOpen
+	pending []snapDone
+	instr   map[uint32]*snapCycleInstr
 }
+
+// snapGap is a span (from, to) of Send Timestamps that a lost datagram can be
+// in: between the two datagrams around a gap in the Sequence Number series
+// (capture is false), or around the capture's admitted drop (capture is true).
+type snapGap struct {
+	from, to uint64
+	capture  bool
+}
+
+// maxSnapGaps bounds the gaps of one era. Past it the two oldest merge into one
+// span, which can only make more verdicts unverifiable.
+const maxSnapGaps = 1024
+
+// snapOpen is the market-by-price group in flight on one instance.
+type snapOpen struct {
+	instrID uint32
+	anchor  uint64
+	set     bool
+}
+
+// snapDone is a completed snapshot group that waits until the instance's
+// mktdata series reaches its Anchor Seq. Only then can the engine tell a
+// recovery snapshot from a periodic one: the InstrumentReset travels on
+// mktdata, and its reorder buffer drains independently of the snapshot port's.
+type snapDone struct {
+	instrID    uint32
+	anchor, ts uint64
+	seq        uint64
+}
+
+// maxSnapPending bounds the waiting groups of one instance. Past it the oldest
+// is judged as periodic, the reading that can only shorten an interval.
+const maxSnapPending = 65536
 
 // snapCycleInstr is the snapshot cycle state of one instrument on one instance.
 type snapCycleInstr struct {
@@ -108,31 +171,45 @@ type snapCycleInstr struct {
 	// until the first one.
 	last    uint64
 	lastSet bool
-	// taints and captureEpoch are the loss marks at last. A different value at
-	// the next observation means a datagram went missing between the two.
-	taints       uint64
-	captureEpoch uint64
 	// intervals counts the judged intervals and heads, of any outcome.
 	intervals int
-	// recoveryAnchor is the new anchor of the last InstrumentReset, while
-	// recoveryPending is true.
-	recoveryAnchor  uint64
-	recoveryPending bool
 }
 
-// snapCycleSetState is the published set that the snapshot cycle rules read for
-// one refdata instance (source IP address, Channel ID), as the reference-data
-// state keys it.
-type snapCycleSetState struct {
+// snapSetEra is the published set of one refdata instance in one era.
+type snapSetEra struct {
+	orderID, eraPos uint64
 	// ids maps each instrument of the frozen set to the Send Timestamp of the set
-	// change that added it. 0 marks the first set the run froze: its instruments
-	// were in the set before the window opened.
+	// change that added it. 0 marks the first set of the era: its instruments
+	// were in the set before the window opened. nil until the first freeze.
 	ids map[uint32]uint64
 	// seq is the latest Valid=1 Manifest Seq seen, and seqTS the Send Timestamp of
 	// its first summary: the moment the publisher announced the set change.
 	seq    uint16
 	seqSet bool
 	seqTS  uint64
+}
+
+// snapCycleSetState is the published set that the snapshot cycle rules read for
+// one refdata instance (source IP address, Channel ID), as the reference-data
+// state keys it: the set of its current era, and of the era before it, which a
+// snapshot port that has not entered the new era yet still reads.
+type snapCycleSetState struct {
+	cur, prev *snapSetEra
+}
+
+// snapResetState holds the InstrumentResets of one publisher (source IP address,
+// Channel ID) in one era whose recovery snapshot has not been judged: the
+// instrument, the new anchor and the reset's Send Timestamp.
+type snapResetState struct {
+	orderID, eraPos uint64
+	anchors         map[uint32]snapReset
+}
+
+// snapReset is one InstrumentReset: the recovery snapshot has Anchor Seq equal
+// to anchor and is sent at ts or later. A group sent before ts is periodic, even
+// with the same Anchor Seq.
+type snapReset struct {
+	anchor, ts uint64
 }
 
 // snapClock is the Send Timestamp range of one publisher (source IP address,
@@ -223,19 +300,78 @@ func (e *Engine) snapCycleObserve(pt *portTracker, f *wire.Frame) {
 	if e.snapCycle(f.Header.ChannelID) == 0 {
 		return
 	}
+	ts := f.Header.SendTS
 	st := pt.snapCycle
 	if st == nil {
 		st = &snapCycleState{orderID: pt.order.id, eraPos: pt.eraPos,
-			windowStart: f.Header.SendTS, windowEnd: f.Header.SendTS,
-			startTaints: pt.taints, startCaptureEpoch: e.curCaptureEpoch,
+			windowStart: ts, windowEnd: ts,
+			taints: pt.taints, captureLossCount: e.curCaptureEpoch, captureLossNow: e.captureLossEpoch,
 			instr: make(map[uint32]*snapCycleInstr)}
 		pt.snapCycle = st
+		// The era already lost datagrams before its first one here: the port
+		// entered it behind a run of stragglers, or the capture admitted a drop.
+		// Anything before this datagram may be missing.
+		if pt.dirtyWindow {
+			st.addGap(0, ts, false)
+		}
+		if pt.captureDirty {
+			st.addGap(0, ts, true)
+		}
+	} else {
+		// A taint that the admitted drops do not account for is a gap of the
+		// series (or a corrupt datagram) before this datagram. The drops
+		// themselves count by the count stamped on the datagram, which is where
+		// in the series they lie.
+		if pt.taints-st.taints > e.captureLossEpoch-st.captureLossNow {
+			st.addGap(st.cur, ts, false)
+		}
+		if e.curCaptureEpoch != st.captureLossCount {
+			st.addGap(st.cur, ts, true)
+		}
 	}
-	st.cur = f.Header.SendTS
-	if f.Header.SendTS > st.windowEnd {
-		st.windowEnd = f.Header.SendTS
+	st.taints, st.captureLossCount, st.captureLossNow = pt.taints, e.curCaptureEpoch, e.captureLossEpoch
+	st.cur = ts
+	if ts > st.windowEnd {
+		st.windowEnd = ts
 	}
 	st.endSeq = f.Header.Sequence
+}
+
+func (st *snapCycleState) addGap(from, to uint64, capture bool) {
+	st.gaps = append(st.gaps, snapGap{from: from, to: to, capture: capture})
+	if len(st.gaps) > maxSnapGaps {
+		a, b := st.gaps[0], st.gaps[1]
+		st.gaps[1] = snapGap{from: min(a.from, b.from), to: max(a.to, b.to), capture: a.capture || b.capture}
+		st.gaps = st.gaps[1:]
+	}
+}
+
+// snapCycleLossIn reports whether the snapshot port can have lost a datagram
+// sent between from and to. A datagram lost there lies in a gap that overlaps the
+// span. openEnd is true for a span that ends after the snapshot port's last
+// datagram: a drop the capture admitted after that datagram counts too. reason
+// is empty when no loss can explain the span.
+func (e *Engine) snapCycleLossIn(st *snapCycleState, from, to uint64, openEnd bool) (core.Status, string) {
+	lost, captured := false, false
+	for _, g := range st.gaps {
+		if g.from < to && g.to > from {
+			if g.capture {
+				captured = true
+			} else {
+				lost = true
+			}
+		}
+	}
+	if openEnd && e.captureLossSince(st.captureLossCount) {
+		captured = true
+	}
+	switch {
+	case captured:
+		return core.Unverifiable, core.ReasonCaptureLoss
+	case lost:
+		return core.Unverifiable, core.ReasonLoss
+	}
+	return core.Violation, ""
 }
 
 // snapCycleTracker returns the snapshot-port tracker of the instance in front of
@@ -249,155 +385,267 @@ func (e *Engine) snapCycleTracker(ch uint8) (*portTracker, *snapCycleState) {
 	return pt, pt.snapCycle
 }
 
-// snapCycleReset records an InstrumentReset of the instance in front of the
-// engine. The next snapshot of instrID with Anchor Seq equal to newAnchor is the
-// recovery snapshot, and it is not periodic.
-func (e *Engine) snapCycleReset(ch uint8, instrID uint32, newAnchor uint64) {
+// snapCycleReset records an InstrumentReset of the publisher in front of the
+// engine, which a mktdata datagram carried. The next snapshot of instrID with
+// Anchor Seq equal to newAnchor is the recovery snapshot, and it is not periodic.
+// The record is the publisher's and its era's, not the snapshot port's: the
+// reset can come before the snapshot port's first datagram.
+func (e *Engine) snapCycleReset(ch uint8, instrID uint32, newAnchor, sendTS uint64) {
+	if e.snapCycle(ch) == 0 {
+		return
+	}
+	mk, ok := e.ports[instanceKey{src: e.curSrc, port: core.PortMktData, ch: ch}]
+	if !ok {
+		return
+	}
+	k := refdataKey{src: e.curSrc, ch: ch}
+	r := e.snapResets[k]
+	if r == nil || r.orderID != mk.order.id || r.eraPos != mk.eraPos {
+		if e.snapResets == nil {
+			e.snapResets = make(map[refdataKey]*snapResetState)
+		}
+		if r == nil && len(e.snapResets) >= maxChannelInstances {
+			return
+		}
+		r = &snapResetState{orderID: mk.order.id, eraPos: mk.eraPos, anchors: make(map[uint32]snapReset)}
+		e.snapResets[k] = r
+	}
+	r.anchors[instrID] = snapReset{anchor: newAnchor, ts: sendTS}
+	// The reset discards any open snapshot group of the instrument.
+	if _, st := e.snapCycleTracker(ch); st != nil && st.open.set && st.open.instrID == instrID {
+		st.open = snapOpen{}
+	}
+}
+
+// snapCycleBegin records a market-by-price SnapshotBegin on the instance in
+// front of the engine.
+func (e *Engine) snapCycleBegin(ch uint8, instrID uint32, anchor uint64) {
+	if e.snapCycle(ch) == 0 {
+		return
+	}
+	if _, st := e.snapCycleTracker(ch); st != nil {
+		st.open = snapOpen{instrID: instrID, anchor: anchor, set: true}
+	}
+}
+
+// snapCycleEnd records a market-by-price SnapshotEnd on the instance in front of
+// the engine. It completes the instance's own group when the End names its
+// instrument.
+func (e *Engine) snapCycleEnd(ch uint8, instrID uint32, seq uint64) {
 	if e.snapCycle(ch) == 0 {
 		return
 	}
 	_, st := e.snapCycleTracker(ch)
-	if st == nil {
-		// No snapshot-port datagram from this address yet in this era, or the
-		// publisher sends its snapshot port from another address. The recovery
-		// snapshot then counts as periodic, which can only shorten an interval,
-		// never lengthen one.
+	if st == nil || !st.open.set {
 		return
 	}
-	in := st.get(instrID)
-	in.recoveryAnchor, in.recoveryPending = newAnchor, true
-}
-
-func (st *snapCycleState) get(instrID uint32) *snapCycleInstr {
-	in := st.instr[instrID]
-	if in == nil {
-		in = &snapCycleInstr{}
-		st.instr[instrID] = in
+	open := st.open
+	st.open = snapOpen{}
+	if open.instrID == instrID {
+		e.snapCycleComplete(ch, instrID, open.anchor, seq)
 	}
-	return in
 }
 
 // snapCycleComplete records a completed snapshot group of instrID on the instance
-// in front of the engine, and judges the interval that it closes. seq is the
-// snapshot-port Sequence Number of the datagram that completed the group.
+// in front of the engine. seq is the snapshot-port Sequence Number of the
+// datagram that completed it.
 //
 // A group counts when its SnapshotEnd names its own instrument. Its contents are
 // the business of the group-structure and reconstruction rules: one defect gets
 // one finding.
+//
+// The verdict waits until the publisher's mktdata series reaches the group's
+// Anchor Seq (see snapDone), and the groups of the instance are judged in the
+// order they completed.
 func (e *Engine) snapCycleComplete(ch uint8, instrID uint32, anchor, seq uint64) {
-	cycle := e.snapCycle(ch)
-	if cycle == 0 {
+	if e.snapCycle(ch) == 0 {
 		return
 	}
 	pt, st := e.snapCycleTracker(ch)
 	if st == nil {
 		return
 	}
-	rule := e.snapCycleRule()
-	in := st.get(instrID)
-	if in.recoveryPending {
-		switch {
-		case anchor == in.recoveryAnchor:
-			// The out-of-cycle recovery snapshot.
-			in.recoveryPending = false
-			return
-		case anchor > in.recoveryAnchor:
-			// A periodic snapshot after the reset. The recovery snapshot was
-			// lost or was not sent, which RESET.* rules judge.
-			in.recoveryPending = false
+	st.pending = append(st.pending, snapDone{instrID: instrID, anchor: anchor, ts: st.cur, seq: seq})
+	if len(st.pending) > maxSnapPending {
+		e.snapCycleJudge(pt, st, ch, st.pending[0])
+		st.pending = st.pending[1:]
+	}
+	e.snapCycleDrain(pt, st, ch, false)
+}
+
+// snapCycleMktdata runs after the engine classified a mktdata datagram of the
+// publisher in front of it: the groups waiting for that point of the series can
+// now be judged.
+func (e *Engine) snapCycleMktdata(ch uint8) {
+	if e.snapCycle(ch) == 0 {
+		return
+	}
+	if pt, st := e.snapCycleTracker(ch); st != nil && len(st.pending) > 0 {
+		e.snapCycleDrain(pt, st, ch, false)
+	}
+}
+
+// snapCycleDrain judges the waiting groups whose Anchor Seq the mktdata series
+// has reached, in order, and stops at the first that it has not reached. all
+// judges every waiting group: the window is closing, and no later mktdata
+// datagram of the era will come.
+func (e *Engine) snapCycleDrain(pt *portTracker, st *snapCycleState, ch uint8, all bool) {
+	n := 0
+	for _, d := range st.pending {
+		if !all && !e.snapMktdataReached(pt.src, ch, st, d.anchor) {
+			break
+		}
+		e.snapCycleJudge(pt, st, ch, d)
+		n++
+	}
+	st.pending = st.pending[n:]
+}
+
+// snapMktdataReached reports whether the publisher's mktdata series has been
+// classified to anchor in the snapshot port's era, or cannot get there: its
+// mktdata is in another era order or a later era.
+func (e *Engine) snapMktdataReached(src netip.Addr, ch uint8, st *snapCycleState, anchor uint64) bool {
+	mk, ok := e.ports[instanceKey{src: src, port: core.PortMktData, ch: ch}]
+	switch {
+	case !ok:
+		// No mktdata from this address yet: an InstrumentReset can still come.
+		return false
+	case mk.order.id != st.orderID || mk.eraPos > st.eraPos:
+		return true
+	case mk.eraPos < st.eraPos:
+		return false
+	}
+	return mk.lastSeq != nil && *mk.lastSeq >= anchor
+}
+
+// snapCycleJudge judges one completed group: a recovery snapshot is skipped, and
+// a periodic one closes the interval since the instrument's last one.
+// Engine.curSrc must name the instance.
+func (e *Engine) snapCycleJudge(pt *portTracker, st *snapCycleState, ch uint8, d snapDone) {
+	if r := e.snapResets[refdataKey{src: pt.src, ch: ch}]; r != nil && r.orderID == st.orderID && r.eraPos == st.eraPos {
+		if a, ok := r.anchors[d.instrID]; ok && d.ts >= a.ts {
+			switch {
+			case d.anchor == a.anchor:
+				// The out-of-cycle recovery snapshot.
+				delete(r.anchors, d.instrID)
+				return
+			case d.anchor > a.anchor:
+				// A periodic snapshot after the reset. The recovery snapshot was
+				// lost or was not sent, which RESET.* rules judge.
+				delete(r.anchors, d.instrID)
+			}
 		}
 	}
-	ts := st.cur
+	// An instrument outside a known published set owes no periodic snapshot, so
+	// its groups start no clock.
+	if set, known := e.snapCycleSetFor(pt.src, ch, st); known {
+		if _, in := set.ids[d.instrID]; !in {
+			return
+		}
+	}
+	rule := e.snapCycleRule()
+	cycle := e.snapCycle(ch)
+	in := st.instr[d.instrID]
+	if in == nil {
+		in = &snapCycleInstr{}
+		st.instr[d.instrID] = in
+	}
 	if !in.lastSet {
-		e.snapCycleHead(pt, st, in, ch, instrID, ts, seq)
-		in.last, in.lastSet = ts, true
-		in.taints, in.captureEpoch = pt.taints, e.curCaptureEpoch
+		e.snapCycleHead(st, in, ch, d)
+		in.last, in.lastSet = d.ts, true
 		return
 	}
-	if ts < in.last {
+	if d.ts < in.last {
 		// Send Timestamp moved back, which FRAME.SEND_TS_MONOTONIC reports. The
 		// interval has no length to judge.
-		in.last = ts
-		in.taints, in.captureEpoch = pt.taints, e.curCaptureEpoch
+		in.last = d.ts
 		return
 	}
-	d := time.Duration(ts - in.last)
+	dur := time.Duration(d.ts - in.last)
 	in.intervals++
-	st2, reason := e.snapCycleLoss(pt, in.taints, in.captureEpoch)
+	status, reason := e.snapCycleLossIn(st, in.last, d.ts, false)
 	if reason == "" {
-		e.snapPassAdd(ch, d)
+		e.snapPassAdd(ch, dur)
 	}
 	switch {
-	case d <= cycle:
-		e.passed(rule, core.PortSnapshot, seq, ch, instrID,
-			fmt.Sprintf("instrument %d: %v between periodic snapshots, within the %v cycle", instrID, d, cycle))
+	case dur <= cycle:
+		e.passed(rule, core.PortSnapshot, d.seq, ch, d.instrID,
+			fmt.Sprintf("instrument %d: %v between periodic snapshots, within the %v cycle", d.instrID, dur, cycle))
 	case reason != "":
-		e.emitOwnReason(rule, st2, core.PortSnapshot, seq, ch, instrID,
+		e.emitOwnReason(rule, status, core.PortSnapshot, d.seq, ch, d.instrID,
 			fmt.Sprintf("instrument %d: %v between periodic snapshots exceeds the %v cycle, but the snapshot port lost datagrams between them; check the path for loss",
-				instrID, d, cycle), reason)
+				d.instrID, dur, cycle), reason)
 	default:
-		e.Emit(rule, core.Violation, core.PortSnapshot, seq, ch, instrID,
-			fmt.Sprintf("instrument %d: %v between periodic snapshots exceeds the %v cycle; %s", instrID, d, cycle, snapCycleHint(ch)))
+		e.Emit(rule, core.Violation, core.PortSnapshot, d.seq, ch, d.instrID,
+			fmt.Sprintf("instrument %d: %v between periodic snapshots exceeds the %v cycle; %s", d.instrID, dur, cycle, snapCycleHint(ch)))
 	}
-	in.last = ts
-	in.taints, in.captureEpoch = pt.taints, e.curCaptureEpoch
+	in.last = d.ts
 }
 
 // snapCycleHead judges the head of an instrument in the published set: the time
-// from the start of its clock to its first periodic snapshot at ts. Only a head
-// longer than its limit reports. A shorter one does not show a full interval.
-func (e *Engine) snapCycleHead(pt *portTracker, st *snapCycleState, in *snapCycleInstr, ch uint8, instrID uint32, ts, seq uint64) {
-	start, limit, ok := e.snapCycleClock(pt.src, st, ch, instrID)
-	if !ok || ts <= start {
+// from the start of its clock to its first periodic snapshot. Only a head longer
+// than its limit reports. A shorter one does not show a full interval.
+func (e *Engine) snapCycleHead(st *snapCycleState, in *snapCycleInstr, ch uint8, d snapDone) {
+	start, limit, ok := e.snapCycleClock(e.curSrc, st, ch, d.instrID)
+	if !ok || d.ts <= start {
 		return
 	}
-	d := time.Duration(ts - start)
-	if d <= limit {
+	dur := time.Duration(d.ts - start)
+	if dur <= limit {
 		return
 	}
 	rule := e.snapCycleRule()
 	in.intervals++
-	if status, reason := e.snapCycleLoss(pt, st.startTaints, st.startCaptureEpoch); reason != "" {
-		e.emitOwnReason(rule, status, core.PortSnapshot, seq, ch, instrID,
-			fmt.Sprintf("instrument %d: first periodic snapshot %v after its clock started, which exceeds %v, but the snapshot port lost datagrams in the window; check the path for loss",
-				instrID, d, limit), reason)
+	if status, reason := e.snapCycleLossIn(st, start, d.ts, false); reason != "" {
+		e.emitOwnReason(rule, status, core.PortSnapshot, d.seq, ch, d.instrID,
+			fmt.Sprintf("instrument %d: first periodic snapshot %v after its clock started, which exceeds %v, but the snapshot port lost datagrams in that span; check the path for loss",
+				d.instrID, dur, limit), reason)
 		return
 	}
-	e.Emit(rule, core.Violation, core.PortSnapshot, seq, ch, instrID,
+	e.Emit(rule, core.Violation, core.PortSnapshot, d.seq, ch, d.instrID,
 		fmt.Sprintf("instrument %d: in the published set and not snapshotted for %v, which exceeds %v; %s",
-			instrID, d, limit, snapCycleHint(ch)))
+			d.instrID, dur, limit, snapCycleHint(ch)))
 }
 
 // snapCycleSetFor returns the published set that the instance at src on channel
-// ch reads, chosen as refdataState.forChannelKey chooses: the set of its own
-// address, or, for an address that sends no refdata, the set that the channel
-// froze last. ok is false when there is none.
-func (e *Engine) snapCycleSetFor(src netip.Addr, ch uint8) (refdataKey, *snapCycleSetState, bool) {
+// ch reads in the era of st, chosen as refdataState.forChannelKey chooses: the
+// set of its own address in the same era, or, for an address that sends no
+// refdata, the set that the channel froze last. known is false when there is
+// none.
+func (e *Engine) snapCycleSetFor(src netip.Addr, ch uint8, st *snapCycleState) (set *snapSetEra, known bool) {
 	k := refdataKey{src: src, ch: ch}
-	if s := e.snapCycleSets[k]; s != nil && s.ids != nil {
-		return k, s, true
-	}
-	if _, own := e.ports[instanceKey{src: src, port: core.PortRefData, ch: ch}]; own {
-		// The address sends refdata and has no frozen set yet. It is not judged
-		// against another publisher's set.
-		return refdataKey{}, nil, false
+	_, ownTracker := e.ports[instanceKey{src: src, port: core.PortRefData, ch: ch}]
+	if s := e.snapCycleSets[k]; s != nil || ownTracker {
+		if s == nil {
+			// The address sends refdata and has no set yet. It is not judged
+			// against another publisher's set.
+			return nil, false
+		}
+		for _, era := range []*snapSetEra{s.cur, s.prev} {
+			if era != nil && era.ids != nil && era.orderID == st.orderID && era.eraPos == st.eraPos {
+				return era, true
+			}
+		}
+		// The address's set belongs to another era. Its reference data has not
+		// established the set of this one.
+		return nil, false
 	}
 	if lk, ok := e.snapCycleLatest[ch]; ok {
-		if s := e.snapCycleSets[lk]; s != nil && s.ids != nil {
-			return lk, s, true
+		if s := e.snapCycleSets[lk]; s != nil && s.cur != nil && s.cur.ids != nil {
+			return s.cur, true
 		}
 	}
-	return refdataKey{}, nil, false
+	return nil, false
 }
 
 // snapCycleClock returns when instrID's clock starts on the instance at src, and
-// the limit of its head. An instrument of the first set the run froze starts at
-// the start of the window, with one cycle. An instrument that a set change added
+// the limit of its head. An instrument of the first set of the era starts at the
+// start of the window, with one cycle. An instrument that a set change added
 // starts at the change, with two cycles (Session Lifecycle, item 6), unless the
 // window starts later. ok is false when the instance reads no published set, or
 // the instrument is not in it.
 func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, instrID uint32) (start uint64, limit time.Duration, ok bool) {
-	_, set, known := e.snapCycleSetFor(src, ch)
+	set, known := e.snapCycleSetFor(src, ch, st)
 	if !known {
 		return 0, 0, false
 	}
@@ -405,30 +653,42 @@ func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, in
 	if !in {
 		return 0, 0, false
 	}
-	return e.snapClockFrom(src, st, ch, admitted)
+	start, limit = e.snapClockFrom(src, st, ch, admitted)
+	return start, limit, true
 }
 
 // snapClockFrom is snapCycleClock for an instrument that entered the set at
-// admitted (0 for the first set).
-func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (uint64, time.Duration, bool) {
+// admitted (0 for the first set of the era).
+func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (uint64, time.Duration) {
 	cycle := e.snapCycle(ch)
 	wStart, _ := e.snapWindow(src, ch, st)
 	if admitted > wStart {
-		return admitted, 2 * cycle, true
+		return admitted, 2 * cycle
 	}
-	return wStart, cycle, true
+	return wStart, cycle
 }
 
-// snapCycleLoss reports whether the instance's snapshot port lost a datagram
-// since the marks were taken. reason is empty when it did not.
-func (e *Engine) snapCycleLoss(pt *portTracker, taints, captureEpoch uint64) (core.Status, string) {
-	switch {
-	case e.captureLossSince(captureEpoch):
-		return core.Unverifiable, core.ReasonCaptureLoss
-	case pt.taints != taints:
-		return core.Unverifiable, core.ReasonLoss
+// snapSetEraFor returns the set of the refdata instance k in the era of its
+// refdata tracker, and starts a new one when the tracker entered another era.
+// The set of the era before is kept for a snapshot port that has not entered the
+// new era yet.
+func (e *Engine) snapSetEraFor(k refdataKey) *snapSetEra {
+	var orderID, eraPos uint64
+	if pt, ok := e.ports[instanceKey{src: k.src, port: core.PortRefData, ch: k.ch}]; ok {
+		orderID, eraPos = pt.order.id, pt.eraPos
 	}
-	return core.Violation, ""
+	if e.snapCycleSets == nil {
+		e.snapCycleSets = make(map[refdataKey]*snapCycleSetState)
+	}
+	s := e.snapCycleSets[k]
+	if s == nil {
+		s = &snapCycleSetState{}
+		e.snapCycleSets[k] = s
+	}
+	if s.cur == nil || s.cur.orderID != orderID || s.cur.eraPos != eraPos {
+		s.prev, s.cur = s.cur, &snapSetEra{orderID: orderID, eraPos: eraPos}
+	}
+	return s.cur
 }
 
 // snapCycleSummary records a Valid=1 ManifestSummary of the refdata instance k.
@@ -438,22 +698,19 @@ func (e *Engine) snapCycleSummary(k refdataKey, seq uint16, sendTS uint64) {
 	if e.snapCycle(k.ch) == 0 {
 		return
 	}
-	s := e.snapCycleSetState(k)
+	s := e.snapSetEraFor(k)
 	if !s.seqSet || s.seq != seq {
 		s.seq, s.seqSet, s.seqTS = seq, true, sendTS
 	}
 }
 
-func (e *Engine) snapCycleSetState(k refdataKey) *snapCycleSetState {
-	if e.snapCycleSets == nil {
-		e.snapCycleSets = make(map[refdataKey]*snapCycleSetState)
+// snapCycleDropSet forgets the set of a refdata instance whose state the engine
+// dropped (refdataState.drop). A set with no state behind it no longer applies.
+func (e *Engine) snapCycleDropSet(k refdataKey) {
+	delete(e.snapCycleSets, k)
+	if e.snapCycleLatest[k.ch] == k {
+		delete(e.snapCycleLatest, k.ch)
 	}
-	s := e.snapCycleSets[k]
-	if s == nil {
-		s = &snapCycleSetState{}
-		e.snapCycleSets[k] = s
-	}
-	return s
 }
 
 // snapCycleManifest records a newly frozen published set of the refdata instance
@@ -469,7 +726,7 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 	if e.snapCycle(k.ch) == 0 {
 		return
 	}
-	s := e.snapCycleSetState(k)
+	s := e.snapSetEraFor(k)
 	changed := sendTS
 	if s.seqSet && s.seq == seq && s.seqTS <= sendTS {
 		changed = s.seqTS
@@ -487,11 +744,20 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 		if key.ch != k.ch || pt.snapCycle == nil {
 			continue
 		}
-		var ids map[uint32]uint64
-		if _, prev, ok := e.snapCycleSetFor(key.src, key.ch); ok {
-			ids = prev.ids
+		r := reader{key: key, pt: pt}
+		if prev, ok := e.snapCycleSetFor(key.src, key.ch, pt.snapCycle); ok {
+			r.ids = prev.ids
 		}
-		before = append(before, reader{key, pt, ids})
+		before = append(before, r)
+	}
+	// The groups that completed before the change are judged first, on the set
+	// they completed in. One that still waits for mktdata is read as periodic:
+	// the reading that can only shorten an interval.
+	prevSrc := e.curSrc
+	defer func() { e.curSrc = prevSrc }()
+	for _, r := range before {
+		e.curSrc = r.key.src
+		e.snapCycleDrain(r.pt, r.pt.snapCycle, r.key.ch, true)
 	}
 
 	next := make(map[uint32]uint64, len(set))
@@ -512,10 +778,8 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 	}
 	e.snapCycleLatest[k.ch] = k
 
-	prevSrc := e.curSrc
-	defer func() { e.curSrc = prevSrc }()
 	for _, r := range before {
-		_, now, ok := e.snapCycleSetFor(r.key.src, r.key.ch)
+		now, ok := e.snapCycleSetFor(r.key.src, r.key.ch, r.pt.snapCycle)
 		if !ok || r.ids == nil {
 			continue
 		}
@@ -531,7 +795,7 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 
 // snapCycleRemoved judges an instrument that left the published set at changed,
 // on the instance that pt tracks, and drops its state. admitted is when it
-// entered the set (0 for the first set).
+// entered the set (0 for the first set of the era).
 func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted, changed uint64) {
 	st := pt.snapCycle
 	rule := e.snapCycleRule()
@@ -545,7 +809,7 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 		}
 		switch {
 		case tail > cycle:
-			if status, reason := e.snapCycleLoss(pt, in.taints, in.captureEpoch); reason != "" {
+			if status, reason := e.snapCycleLossIn(st, in.last, changed, changed > st.windowEnd); reason != "" {
 				e.emitOwnReason(rule, status, core.PortSnapshot, st.endSeq, ch, id,
 					fmt.Sprintf("instrument %d: no periodic snapshot in the %v before it left the published set, but the snapshot port lost datagrams after its last one; check the path for loss", id, tail), reason)
 				return
@@ -559,7 +823,7 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 		}
 		return
 	}
-	start, limit, _ := e.snapClockFrom(pt.src, st, ch, admitted)
+	start, limit := e.snapClockFrom(pt.src, st, ch, admitted)
 	var d time.Duration
 	if changed > start {
 		d = time.Duration(changed - start)
@@ -569,9 +833,9 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 			fmt.Sprintf("instrument %d: left the published set %v after its clock started, before a snapshot was due", id, d))
 		return
 	}
-	if status, reason := e.snapCycleLoss(pt, st.startTaints, st.startCaptureEpoch); reason != "" {
+	if status, reason := e.snapCycleLossIn(st, start, changed, changed > st.windowEnd); reason != "" {
 		e.emitOwnReason(rule, status, core.PortSnapshot, st.endSeq, ch, id,
-			fmt.Sprintf("instrument %d: not snapshotted in the %v before it left the published set, but the snapshot port lost datagrams in the window; check the path for loss", id, d), reason)
+			fmt.Sprintf("instrument %d: not snapshotted in the %v before it left the published set, but the snapshot port lost datagrams in that span; check the path for loss", id, d), reason)
 		return
 	}
 	e.Emit(rule, core.Violation, core.PortSnapshot, st.endSeq, ch, id,
@@ -579,25 +843,28 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 			id, d, limit, snapCycleHint(ch)))
 }
 
-// snapCycleClose judges the open tails of the instance that pt tracks on
-// channel ch, and discards its snapshot cycle state. Engine.curSrc must name the
-// instance. It runs when the window of the era ends: before the snapshot port
-// enters a new era, at end of run, and when the tracker is evicted (evicted is
-// then true, and a tail cannot be a violation: the discarded buffer can hold the
-// snapshot).
+// snapCycleClose judges the waiting groups and the open tails of the instance
+// that pt tracks on channel ch, and discards its snapshot cycle state.
+// Engine.curSrc must name the instance. It runs when the window of the era
+// ends: before the snapshot port enters a new era, at end of run, and when the
+// tracker is evicted (evicted is then true, and a tail cannot be a violation: the
+// discarded buffer can hold the snapshot).
 func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 	st := pt.snapCycle
 	cycle := e.snapCycle(ch)
 	if st == nil || cycle == 0 {
 		return
 	}
+	// No later mktdata datagram of this era comes to settle the waiting groups,
+	// so each is read as periodic: the reading that can only shorten an interval.
+	e.snapCycleDrain(pt, st, ch, true)
 	pt.snapCycle = nil
 	rule := e.snapCycleRule()
-	_, set, known := e.snapCycleSetFor(pt.src, ch)
+	set, known := e.snapCycleSetFor(pt.src, ch, st)
 	_, wEnd := e.snapWindow(pt.src, ch, st)
 	if !known {
 		e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, 0,
-			fmt.Sprintf("channel %d: no published set was observed, so instruments the window did not snapshot are not known; bind --refdata-port to judge them", ch))
+			fmt.Sprintf("channel %d: no published set was observed in this era, so instruments the window did not snapshot are not known; bind --refdata-port to judge them", ch))
 	}
 	ids := slices.Collect(maps.Keys(st.instr))
 	if known {
@@ -611,13 +878,11 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 	for _, id := range ids {
 		in := st.instr[id]
 		if in != nil && in.lastSet {
-			e.snapCycleTail(pt, st, in, ch, id, wEnd, known, evicted)
+			e.snapCycleTail(st, in, ch, id, wEnd, set, known, evicted)
 			continue
 		}
 		start, limit, ok := e.snapCycleClock(pt.src, st, ch, id)
 		if !ok {
-			// Only an InstrumentReset or a recovery snapshot of an instrument
-			// outside the published set: no periodic snapshot is owed.
 			continue
 		}
 		var d time.Duration
@@ -632,9 +897,9 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 			e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
 				fmt.Sprintf("instrument %d: not snapshotted in %v, but the tracker was evicted with its buffer", id, d))
 		default:
-			if status, reason := e.snapCycleLoss(pt, st.startTaints, st.startCaptureEpoch); reason != "" {
+			if status, reason := e.snapCycleLossIn(st, start, wEnd, true); reason != "" {
 				e.emitOwnReason(rule, status, core.PortSnapshot, st.endSeq, ch, id,
-					fmt.Sprintf("instrument %d: in the published set and not snapshotted in %v, but the snapshot port lost datagrams in the window; check the path for loss", id, d), reason)
+					fmt.Sprintf("instrument %d: in the published set and not snapshotted in %v, but the snapshot port lost datagrams in that span; check the path for loss", id, d), reason)
 				continue
 			}
 			e.Emit(rule, core.Violation, core.PortSnapshot, st.endSeq, ch, id,
@@ -646,7 +911,7 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 
 // snapCycleTail judges the open tail of one instrument that had a periodic
 // snapshot in the window, which ends at wEnd.
-func (e *Engine) snapCycleTail(pt *portTracker, st *snapCycleState, in *snapCycleInstr, ch uint8, id uint32, wEnd uint64, known, evicted bool) {
+func (e *Engine) snapCycleTail(st *snapCycleState, in *snapCycleInstr, ch uint8, id uint32, wEnd uint64, set *snapSetEra, known, evicted bool) {
 	rule := e.snapCycleRule()
 	cycle := e.snapCycle(ch)
 	var tail time.Duration
@@ -666,12 +931,10 @@ func (e *Engine) snapCycleTail(pt *portTracker, st *snapCycleState, in *snapCycl
 		return
 	}
 	if known {
-		if _, set, _ := e.snapCycleSetFor(pt.src, ch); set != nil {
-			if _, ok := set.ids[id]; !ok {
-				e.inapplicable(rule, core.PortSnapshot, st.endSeq, ch, id,
-					fmt.Sprintf("instrument %d: not in the published set at the end of the window, so no snapshot is owed", id))
-				return
-			}
+		if _, ok := set.ids[id]; !ok {
+			e.inapplicable(rule, core.PortSnapshot, st.endSeq, ch, id,
+				fmt.Sprintf("instrument %d: not in the published set at the end of the window, so no snapshot is owed", id))
+			return
 		}
 	}
 	switch {
@@ -682,7 +945,7 @@ func (e *Engine) snapCycleTail(pt *portTracker, st *snapCycleState, in *snapCycl
 		e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
 			fmt.Sprintf("instrument %d: no periodic snapshot in the last %v of window, but no published set was observed to show that it stayed in the set; bind --refdata-port to judge it", id, tail))
 	default:
-		if status, reason := e.snapCycleLoss(pt, in.taints, in.captureEpoch); reason != "" {
+		if status, reason := e.snapCycleLossIn(st, in.last, wEnd, true); reason != "" {
 			e.emitOwnReason(rule, status, core.PortSnapshot, st.endSeq, ch, id,
 				fmt.Sprintf("instrument %d: no periodic snapshot in the last %v of window, but the snapshot port lost datagrams after its last one; check the path for loss", id, tail), reason)
 			return
@@ -705,38 +968,37 @@ func (e *Engine) snapCycleEndRun() {
 }
 
 // maxPassSamples bounds the interval samples that one instance keeps for its
-// pass time. Past the bound the sampler keeps every second sample and doubles its
-// stride, so the samples stay spread over the whole run. Max is exact.
+// pass time. Past the bound the sampler keeps a uniform random sample of every
+// interval so far (a reservoir), from a fixed seed so that one input gives one
+// report. Max is exact.
 const maxPassSamples = 4096
 
 // passSampler holds the observed intervals between periodic snapshots of one
 // instance: the time one instrument waited for the next pass.
+//
+// **A reservoir, not a stride.** Keeping every k-th interval reads one phase of
+// a repeating pattern: a round robin whose intervals repeat with the period of
+// the stride reports one of them as the median.
 type passSampler struct {
 	n       uint64
 	max     time.Duration
-	stride  uint64
 	samples []time.Duration
+	rng     *rand.Rand
 }
 
 func (p *passSampler) add(d time.Duration) {
 	p.n++
 	p.max = max(p.max, d)
-	if p.stride == 0 {
-		p.stride = 1
-	}
-	if (p.n-1)%p.stride != 0 {
-		return
-	}
-	p.samples = append(p.samples, d)
 	if len(p.samples) < maxPassSamples {
+		p.samples = append(p.samples, d)
 		return
 	}
-	kept := p.samples[:0]
-	for i := 0; i < len(p.samples); i += 2 {
-		kept = append(kept, p.samples[i])
+	if p.rng == nil {
+		p.rng = rand.New(rand.NewPCG(0x5eed, 0xc1c1e))
 	}
-	p.samples = kept
-	p.stride *= 2
+	if j := p.rng.Uint64N(p.n); j < maxPassSamples {
+		p.samples[j] = d
+	}
 }
 
 func (p *passSampler) p50() time.Duration {
