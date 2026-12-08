@@ -940,3 +940,131 @@ func TestSnapCycleSetIsDroppedWithItsState(t *testing.T) {
 		t.Errorf("channel still names the dropped set as its latest")
 	}
 }
+
+// A snapshot port that sends no datagram in an era has no snapshot-port state,
+// but the publisher's other ports show the era. Each instrument of its published
+// set was never snapshotted in the publisher's window.
+func TestSnapCycleSilentSnapshotPort(t *testing.T) {
+	t.Run("silent after a restart", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2, 3)
+		for ts := 0.0; ts <= 100; ts += 3 {
+			c.mktdata(ts)
+			c.snapAt(ts, uint32(int(ts/3)%3)+1, c.seq[srcA][core.PortMktData]-1)
+		}
+		c.newEra()
+		c.publish(101, 1, 1, 2, 3)
+		for ts := 101.0; ts <= 900; ts += 10 {
+			c.mktdata(ts)
+		}
+		got := countCycle(t, c.end())
+		if got.viol != 3 {
+			t.Errorf("snapshot port silent for 800 s: %d violation(s), want 3 (one per instrument)", got.viol)
+		}
+		if got.pass == 0 {
+			t.Errorf("compliant first era: no pass")
+		}
+	})
+	t.Run("silent for the whole run", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2, 3)
+		for ts := 0.0; ts <= 100; ts += 10 {
+			c.mktdata(ts)
+		}
+		if got := countCycle(t, c.end()); got.viol != 3 {
+			t.Errorf("no snapshot datagram in the run: %d violation(s), want 3", got.viol)
+		}
+	})
+	t.Run("window within the cycle", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2)
+		c.mktdata(5)
+		got := countCycle(t, c.end())
+		if got.viol != 0 || got.unver[core.ReasonInsufficientWindow] != 2 {
+			t.Errorf("5 s window: %d violation(s), unverifiable %v; want 0 and 2 insufficient_window", got.viol, got.unver)
+		}
+	})
+	t.Run("no published set", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		for ts := 0.0; ts <= 100; ts += 10 {
+			c.mktdata(ts)
+		}
+		got := countCycle(t, c.end())
+		if got.viol != 0 || got.unver[core.ReasonColdStart] != 1 {
+			t.Errorf("no refdata: %d violation(s), unverifiable %v; want 0 and 1 cold_start", got.viol, got.unver)
+		}
+	})
+	t.Run("no snapshot port bound", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.e.cfg.NoSnapshotPort = true
+		c.publish(0, 1, 1, 2, 3)
+		for ts := 0.0; ts <= 100; ts += 10 {
+			c.mktdata(ts)
+		}
+		if fs := c.end(); len(fs) != 0 {
+			t.Errorf("no snapshot port bound: %d finding(s), want 0", len(fs))
+		}
+	})
+}
+
+// A loss-free stretch longer than the cycle shows the violation by itself. One
+// admitted capture drop at 600 s cannot explain a 600 s tail: 300 s to 600 s has
+// no loss. A sequence gap inside a 60 s interval leaves 29 s with no loss.
+func TestSnapCycleLossFreeStretchViolates(t *testing.T) {
+	t.Run("capture drop in a long tail", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1)
+		for ts := 0.0; ts <= 300; ts += 5 {
+			c.mktdata(ts)
+			c.snapAt(ts, 1, c.seq[srcA][core.PortMktData]-1)
+		}
+		for ts := 305.0; ts <= 900; ts += 5 {
+			if ts == 600 {
+				c.e.ObserveCaptureLoss(1)
+			}
+			c.mktdata(ts)
+		}
+		got := countCycle(t, c.end())
+		if got.viol != 1 || len(got.unver) != 0 {
+			t.Errorf("600 s tail with one drop at 600 s: %d violation(s), unverifiable %v; want 1 and none", got.viol, got.unver)
+		}
+	})
+	t.Run("sequence gap in a long interval", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2)
+		c.snapAt(0, 1, 1)
+		for ts := 0.5; ts < 60; ts += 4 {
+			if ts == 32.5 {
+				c.skip(srcA, core.PortSnapshot)
+			}
+			c.snapAt(ts, 2, 1)
+		}
+		c.snapAt(60, 1, 2)
+		var viol, unver int
+		for _, f := range c.end() {
+			if f.InstrumentID != 1 {
+				continue
+			}
+			switch f.Status {
+			case core.Violation:
+				viol++
+			case core.Unverifiable:
+				unver++
+			}
+		}
+		if viol != 1 || unver != 0 {
+			t.Errorf("60 s interval with a gap at about 30 s: %d violation(s), %d unverifiable; want 1 and 0", viol, unver)
+		}
+	})
+	t.Run("short stretches stay unverifiable", func(t *testing.T) {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1)
+		c.snapAt(0, 1, 1)
+		c.skip(srcA, core.PortSnapshot)
+		c.snapAt(15, 1, 2)
+		got := countCycle(t, c.end())
+		if got.viol != 0 || got.unver[core.ReasonLoss] != 1 {
+			t.Errorf("15 s interval with a gap across it: %d violation(s), unverifiable %v; want 0 and 1 loss", got.viol, got.unver)
+		}
+	})
+}
