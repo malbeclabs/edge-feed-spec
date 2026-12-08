@@ -1068,3 +1068,41 @@ func TestSnapCycleLossFreeStretchViolates(t *testing.T) {
 		}
 	})
 }
+
+// A publisher restarts at 100 s. Its reference data comes first, and its
+// snapshot loop starts at 105 s, finishes the first cycle in 6 s, then runs a
+// compliant 9 s cycle. No cycle is longer than 10 s. An era that starts in the
+// capture gives its first set two cycles, so the 11 s head of instrument 3 is
+// not a violation. A first snapshot past two cycles still is.
+func TestSnapCycleRestartFirstCycleAfterRefdata(t *testing.T) {
+	run := func(t *testing.T, loopStart float64) cycleCounts {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2, 3)
+		for i := 0; i < 11; i++ {
+			b := float64(i) * 9
+			c.snapAt(b+1, 1, uint64(i))
+			c.snapAt(b+4, 2, uint64(i))
+			c.snapAt(b+7, 3, uint64(i))
+		}
+		c.newEra()
+		c.publish(100, 1, 1, 2, 3)
+		for i := 0; i < 10; i++ {
+			b := loopStart + float64(i)*9
+			c.snapAt(b, 1, uint64(i))
+			c.snapAt(b+3, 2, uint64(i))
+			c.snapAt(b+6, 3, uint64(i))
+		}
+		return countCycle(t, c.end())
+	}
+	t.Run("loop starts 5 s after the restart", func(t *testing.T) {
+		if got := run(t, 105); got.viol != 0 {
+			t.Errorf("compliant restart: %d violation(s), want 0", got.viol)
+		}
+	})
+	t.Run("loop starts 25 s after the restart", func(t *testing.T) {
+		// Heads of 25 s, 28 s and 31 s, each past two cycles.
+		if got := run(t, 125); got.viol != 3 {
+			t.Errorf("late first cycle after a restart: %d violation(s), want 3", got.viol)
+		}
+	})
+}

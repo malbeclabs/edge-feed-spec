@@ -768,12 +768,20 @@ func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, in
 }
 
 // snapClockFrom is snapCycleClock for an instrument that entered the set at
-// admitted (0 for the first set of the era).
+// admitted (0 for the first set of the era). An era that started in the capture
+// (eraPos past the first of its era order) gives its first set two cycles too.
 func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (uint64, time.Duration) {
 	cycle := e.snapCycle(ch)
 	wStart, _ := e.snapWindow(src, ch, st)
-	if admitted > wStart {
+	switch {
+	case admitted > wStart:
 		return admitted, 2 * cycle
+	case st.eraPos > 1:
+		// The era started in the capture: the publisher restarted. Its window
+		// starts at its first datagram of the era, which can be reference data
+		// sent before its snapshot loop starts, so its first cycle can end only
+		// after the cycle in progress.
+		return wStart, 2 * cycle
 	}
 	return wStart, cycle
 }
