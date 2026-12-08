@@ -54,6 +54,12 @@ type Engine struct {
 	// drains old-era datagrams. See mboStraggler.
 	curEraOrderID uint64
 	curEraPos     uint64
+	// mbpStale is true while classify handles a market-by-price datagram of an
+	// era that its channel instance has already left (mbpObserveEra sets it).
+	// mbpStragglers holds, per channel, the straggler state those datagrams are
+	// graded against. See withMBPEra.
+	mbpStale      bool
+	mbpStragglers map[uint8]*mbpStraggler
 	now           func() time.Time
 	// reorder buffers and seq trackers, one per channel instance — per (source
 	// address, port, channel). Sequencing keys on the instance and never on the
@@ -1035,7 +1041,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		case core.FeedMBO:
 			e.checkMBO(f, f.Header.ChannelID, hasTransportFinding(sf))
 		case core.FeedMBP:
-			e.checkMBP(f, f.Header.ChannelID)
+			e.withMBPEra(f.Header.ChannelID, func() { e.checkMBP(f, f.Header.ChannelID) })
 		}
 	}
 
@@ -1044,7 +1050,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		e.checkMBOSnapshot(f, f.Header.ChannelID, f.Header.Sequence)
 	}
 	if port == core.PortSnapshot && e.cfg.Feed == core.FeedMBP {
-		e.checkMBPSnapshot(f, f.Header.ChannelID, f.Header.Sequence)
+		e.withMBPEra(f.Header.ChannelID, func() { e.checkMBPSnapshot(f, f.Header.ChannelID, f.Header.Sequence) })
 	}
 
 	// The admissions up to this frame's arrival are now spent on this series: the
@@ -1212,6 +1218,7 @@ func (e *Engine) EndRun() {
 
 	// Flush any snapshot groups that were opened but never closed.
 	e.flushOpenSnaps()
+	e.closeMBPStragglers()
 	e.flushOpenMBPSnaps()
 
 	// Task 22: reset-recovery and round-robin end-of-run checks.

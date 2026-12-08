@@ -2,7 +2,9 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/wire"
@@ -255,6 +257,9 @@ type mbpState struct {
 	// leftCount holds, per channel, the Reset Count of the era the channel left
 	// at its last wipe.
 	leftCount map[uint8]uint8
+	// oldEra is true on the straggler state of an era that the channel instance
+	// has left (withMBPEra).
+	oldEra bool
 }
 
 func newMBPState() *mbpState {
@@ -350,12 +355,16 @@ func (e *Engine) ensureMBP() {
 // snapshot port led the reset, since it has already advanced and its new-era groups
 // are clean (F4).
 func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
+	e.mbpStale = false
 	if e.cfg.Feed != core.FeedMBP {
 		return
 	}
 	e.ensureMBP()
 	o := pt.order
 	if o.mbpSeenSet && pt.eraPos <= o.mbpSeen {
+		// An earlier era than the latest one of the instance is a straggler: the
+		// port drains its reorder buffer after another port entered the new era.
+		e.mbpStale = pt.eraPos < o.mbpSeen
 		return
 	}
 	first := !o.mbpSeenSet
@@ -376,6 +385,82 @@ func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
 		return
 	}
 	e.taintOn(core.PortSnapshot, ch)
+}
+
+// mbpStraggler is the state that the datagrams of one era, which the channel
+// instance has left, are graded against.
+type mbpStraggler struct {
+	state   *mbpState
+	orderID uint64
+	pos     uint64
+}
+
+// withMBPEra runs fn, one of the market-by-price checks of the datagram that
+// classify is handling, against the state of the datagram's era.
+//
+// **A straggler does not act on the state of the new era.** One port of an
+// instance enters a new era first, and mbpObserveEra wipes the channel. The
+// other ports still classify the old-era datagrams in their reorder buffers
+// before they advance. Without this, an old-era snapshot group then becomes the
+// baseline of its instrument in the new era. Its Last Instrument Seq stays in the
+// tracker, the new era's first delta (Per-Instrument Seq 1) reads as a restart
+// after a snapshot, and every later group reads as a baseline before a hole,
+// until the instrument's new series passes the old value. On a quiet instrument
+// that is never.
+//
+// A straggler is graded against a straggler state of its era, which starts empty
+// when the first straggler of that era arrives, as for market-by-order
+// (selectMBOForDatagram). Its rules still report an outcome, the datagrams of one
+// old-era group find each other, and the state of the new era does not change.
+// The history before the wipe is gone, so a straggler is graded as at cold start.
+func (e *Engine) withMBPEra(ch uint8, fn func()) {
+	if !e.mbpStale {
+		e.closeMBPStraggler(ch)
+		fn()
+		return
+	}
+	st := e.mbpStragglers[ch]
+	if st == nil || st.orderID != e.curEraOrderID || st.pos != e.curEraPos {
+		e.closeMBPStraggler(ch)
+		if e.mbpStragglers == nil {
+			e.mbpStragglers = make(map[uint8]*mbpStraggler)
+		}
+		st = &mbpStraggler{state: newMBPState(), orderID: e.curEraOrderID, pos: e.curEraPos}
+		st.state.oldEra = true
+		e.mbpStragglers[ch] = st
+	}
+	live := e.mbp
+	e.mbp = st.state
+	defer func() { e.mbp = live }()
+	fn()
+}
+
+// closeMBPStraggler decides the snapshot group that the channel's straggler state
+// still has open, and discards the state. A Reset Count change ends every group
+// that its era had in flight, so the group is not a publisher fault: it is
+// Unverifiable, reason transition.
+func (e *Engine) closeMBPStraggler(ch uint8) {
+	st := e.mbpStragglers[ch]
+	if st == nil {
+		return
+	}
+	delete(e.mbpStragglers, ch)
+	open := st.state.open[ch]
+	if open == nil {
+		return
+	}
+	e.withoutEvidence(func() {
+		e.unverified("MBP.SNAP.GROUP_STRUCTURE", core.ReasonTransition, core.PortSnapshot, open.lastSnapPortSeq, ch, open.key.instrID,
+			fmt.Sprintf("instrument %d: snapshot id %d was open in an era that a Reset Count change ended",
+				open.key.instrID, open.snapID))
+	})
+}
+
+// closeMBPStragglers closes the straggler state of every channel, at end of run.
+func (e *Engine) closeMBPStragglers() {
+	for _, ch := range slices.Sorted(maps.Keys(e.mbpStragglers)) {
+		e.closeMBPStraggler(ch)
+	}
 }
 
 // checkMBP validates the mktdata deltas in one frame.
@@ -727,7 +812,14 @@ func mbpReason(st core.Status) string {
 // an orphan is a group's tail emitted after an `InstrumentReset` discarded it
 // (malbeclabs/phoenix#163), and blanket-forgiving orphans silences the rule while
 // still looking clean on a capture's head.
+//
+// On a straggler state, an orphan before its first `SnapshotBegin` is the tail of
+// a group whose Begin the channel classified before the Reset Count wipe. The
+// Reset Count change ended that group, so the reason is transition.
 func (e *Engine) mbpOrphanStatus(ch uint8) (core.Status, string) {
+	if e.mbp.oldEra && !e.mbp.sawBegin[ch] {
+		return core.Unverifiable, core.ReasonTransition
+	}
 	if !e.mbp.sawBegin[ch] {
 		return core.Unverifiable, core.ReasonColdStart
 	}
