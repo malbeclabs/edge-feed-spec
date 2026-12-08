@@ -348,10 +348,15 @@ func (e *Engine) ensureMBP() {
 // address wiped for the new era. It wipes nothing and leaves the record as it
 // is, so its later entry into the new era does not wipe again.
 //
-// That taint is what keeps the wipe's own consequences off the publisher's record:
-// the group the wipe just dropped may still have frames in flight on the snapshot
-// port, and without it each one is a false MBP.SNAP.GROUP_STRUCTURE orphan. The
-// snapshot series clears the flag when it advances its own era. Skipped when the
+// That taint keeps the wipe's own consequences off the publisher's record where
+// the straggler state (withMBPEra) does not reach. The straggler state takes the
+// old-era datagrams of the instance that wiped. The taint is channel-wide, and it
+// also reaches a snapshot series keyed under another address, as after a lease
+// move (TestSnapTaintIsChannelWide). The datagrams of that series are not
+// stragglers of the instance that wiped, so they go to the new-era state. Without
+// the taint, the tail of a group that the wipe dropped is a false
+// MBP.SNAP.GROUP_STRUCTURE orphan there. The snapshot series clears the flag when
+// it advances its own era. Skipped when the
 // snapshot port led the reset, since it has already advanced and its new-era groups
 // are clean (F4).
 func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
@@ -821,9 +826,9 @@ func mbpReason(st core.Status) string {
 // (malbeclabs/phoenix#163), and blanket-forgiving orphans silences the rule while
 // still looking clean on a capture's head.
 //
-// On a straggler state, an orphan before its first `SnapshotBegin` is the tail of
-// a group whose Begin the channel classified before the Reset Count wipe. The
-// Reset Count change ended that group, so the reason is transition.
+// On a straggler state, an orphan before its first `SnapshotBegin` belongs to a
+// group that began before the wipe. The Reset Count change ended that group, so
+// the reason is transition.
 func (e *Engine) mbpOrphanStatus(ch uint8) (core.Status, string) {
 	if e.mbp.oldEra && !e.mbp.sawBegin[ch] {
 		return core.Unverifiable, core.ReasonTransition
