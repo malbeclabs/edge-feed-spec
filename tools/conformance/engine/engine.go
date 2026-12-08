@@ -989,7 +989,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	e.mbpObserveEra(pt, port, f.Header.ChannelID)
 
 	// The snapshot cycle window is the publisher's datagrams on every port.
-	e.snapCycleTouch(pt, port, f.Header.ChannelID, f.Header.SendTS)
+	e.snapCycleTouch(pt, port, f.Header.ChannelID, f.Header.Sequence, f.Header.SendTS)
 
 	// FRAME.SEQ_RESET_GAP: backward seq motion without a reset-count change is
 	// a publisher violation. A plain forward gap is transport loss (not a violation).

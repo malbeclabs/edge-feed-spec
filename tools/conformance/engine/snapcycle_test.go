@@ -6,6 +6,7 @@ package engine
 // explicitly, in seconds. No test reads the wall clock.
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -26,7 +27,7 @@ const (
 // (source IP address, port) and a Flush after each one, so each datagram is
 // classified in the order the test sends it.
 type cycleTape struct {
-	t     *testing.T
+	t     testing.TB
 	e     *Engine
 	ac    *allCapture
 	feed  core.Feed
@@ -36,9 +37,13 @@ type cycleTape struct {
 	snap  uint32 // the next Snapshot ID
 	// hold keeps each datagram in its reorder buffer: sendFrom does not Flush.
 	hold bool
+	// base is the first Sequence Number of each series in the current era. The
+	// first era starts at 1000: the capture joins a publisher that is already
+	// running. newEra starts the next at 0, as a publisher restart does.
+	base uint64
 }
 
-func newCycleTape(t *testing.T, feed core.Feed, cycle time.Duration) *cycleTape {
+func newCycleTape(t testing.TB, feed core.Feed, cycle time.Duration) *cycleTape {
 	ac := &allCapture{}
 	e := New(Config{Feed: feed, ReorderWindow: 1, ExpectSnapshotCycle: cycle, SourceRegistry: stubRegistry{}}, ac)
 	magic := wire.MagicMBP
@@ -46,16 +51,13 @@ func newCycleTape(t *testing.T, feed core.Feed, cycle time.Duration) *cycleTape 
 		magic = wire.MagicMBO
 	}
 	return &cycleTape{t: t, e: e, ac: ac, feed: feed, magic: magic, reset: 1,
-		seq: map[netip.Addr]map[core.Port]uint64{}, snap: 1}
+		seq: map[netip.Addr]map[core.Port]uint64{}, snap: 1, base: 1000}
 }
 
 func secs(s float64) uint64 { return uint64(s * float64(time.Second)) }
 
 func (c *cycleTape) sendFrom(src netip.Addr, port core.Port, raw func(seq uint64) []byte) {
-	if c.seq[src] == nil {
-		c.seq[src] = map[core.Port]uint64{}
-	}
-	s := c.seq[src][port]
+	s := c.next(src, port)
 	c.seq[src][port] = s + 1
 	f, sf := wire.Decode(raw(s), c.magic)
 	c.e.Process(src, f, port, sf)
@@ -89,12 +91,20 @@ func (c *cycleTape) mbpEnd(src netip.Addr, ts float64, instrID, snapID uint32) {
 	})
 }
 
-// skip loses the next datagram of the port: its Sequence Number is never sent.
-func (c *cycleTape) skip(src netip.Addr, port core.Port) {
+// next returns the Sequence Number of the next datagram of the port.
+func (c *cycleTape) next(src netip.Addr, port core.Port) uint64 {
 	if c.seq[src] == nil {
 		c.seq[src] = map[core.Port]uint64{}
 	}
-	c.seq[src][port]++
+	if _, ok := c.seq[src][port]; !ok {
+		c.seq[src][port] = c.base
+	}
+	return c.seq[src][port]
+}
+
+// skip loses the next datagram of the port: its Sequence Number is never sent.
+func (c *cycleTape) skip(src netip.Addr, port core.Port) {
+	c.seq[src][port] = c.next(src, port) + 1
 }
 
 // snapFrom sends one complete snapshot group of instrID, with no levels, at ts.
@@ -122,12 +132,17 @@ func (c *cycleTape) snapAt(ts float64, instrID uint32, anchor uint64) {
 // publish sends a ManifestSummary and one InstrumentDefinition for each id at
 // ts, all tagged with manifestSeq. The channel freezes the set on the last one.
 func (c *cycleTape) publish(ts float64, manifestSeq uint16, ids ...uint32) {
-	c.sendFrom(srcA, core.PortRefData, func(seq uint64) []byte {
+	c.publishFrom(srcA, ts, manifestSeq, ids...)
+}
+
+// publishFrom is publish from the publisher at src.
+func (c *cycleTape) publishFrom(src netip.Addr, ts float64, manifestSeq uint16, ids ...uint32) {
+	c.sendFrom(src, core.PortRefData, func(seq uint64) []byte {
 		return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(ts)).Seq(seq).
 			Msg(wire.TypeManifest, 24, manifestBody(1, manifestSeq, uint32(len(ids)))).Bytes()
 	})
 	for _, id := range ids {
-		c.sendFrom(srcA, core.PortRefData, func(seq uint64) []byte {
+		c.sendFrom(src, core.PortRefData, func(seq uint64) []byte {
 			return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(ts)).Seq(seq).
 				Msg(wire.TypeInstrumentDef, 130, instrDefTOBBody(id, manifestSeq)).Bytes()
 		})
@@ -135,7 +150,7 @@ func (c *cycleTape) publish(ts float64, manifestSeq uint16, ids ...uint32) {
 	if !c.e.snapCycleOn() {
 		return
 	}
-	s := c.e.snapCycleSets[refdataKey{src: srcA, ch: cycleCh}]
+	s := c.e.snapCycleSets[refdataKey{src: src, ch: cycleCh}]
 	if s == nil || s.cur == nil || s.cur.ids == nil {
 		c.t.Fatalf("fixture: no published set after the refdata at %vs", ts)
 	}
@@ -149,7 +164,7 @@ func (c *cycleTape) publish(ts float64, manifestSeq uint16, ids ...uint32) {
 // instrReset sends an InstrumentReset of instrID on mktdata at ts, with the
 // datagram's own Sequence Number as the new anchor. It returns that anchor.
 func (c *cycleTape) instrReset(ts float64, instrID uint32) uint64 {
-	anchor := c.seq[srcA][core.PortMktData]
+	anchor := c.next(srcA, core.PortMktData)
 	c.sendFrom(srcA, core.PortMktData, func(seq uint64) []byte {
 		return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(ts)).Seq(seq).
 			Msg(wire.TypeInstrReset, 28, func(b *wb.Body) {
@@ -163,6 +178,7 @@ func (c *cycleTape) instrReset(ts float64, instrID uint32) uint64 {
 // restarts at 0.
 func (c *cycleTape) newEra() {
 	c.reset++
+	c.base = 0
 	c.seq = map[netip.Addr]map[core.Port]uint64{}
 }
 
@@ -788,15 +804,16 @@ func TestSnapCycleRecoveryBeforeItsReset(t *testing.T) {
 			c := newCycleTape(t, feed, cycleTest)
 			c.publish(0, 1, 1)
 			c.mktdata(0)
-			c.snapAt(0, 1, 0)
+			b := c.base
+			c.snapAt(0, 1, b)
 			// The recovery snapshot, anchored at the next mktdata Sequence
 			// Number, is classified before the reset that names it.
-			c.snapAt(9, 1, 1)
-			if a := c.instrReset(8.5, 1); a != 1 {
-				t.Fatalf("fixture: reset anchor %d, want 1", a)
+			c.snapAt(9, 1, b+1)
+			if a := c.instrReset(8.5, 1); a != b+1 {
+				t.Fatalf("fixture: reset anchor %d, want %d", a, b+1)
 			}
 			c.mktdata(15)
-			c.snapAt(15, 1, 2)
+			c.snapAt(15, 1, b+2)
 			got := countCycle(t, c.end())
 			if got.viol != 1 || got.pass != 0 {
 				t.Errorf("recovery before its reset: %d violation(s), %d pass(es); want 1 and 0", got.viol, got.pass)
@@ -1105,4 +1122,164 @@ func TestSnapCycleRestartFirstCycleAfterRefdata(t *testing.T) {
 			t.Errorf("late first cycle after a restart: %d violation(s), want 3", got.viol)
 		}
 	})
+}
+
+// The cost of one snapshot group must not grow with the capture drops of the
+// era. Each drop gives the era one more capture gap.
+func BenchmarkSnapCycleSnapshotAfterDrops(b *testing.B) {
+	for _, drops := range []int{0, 1100} {
+		b.Run(fmt.Sprintf("drops=%d", drops), func(b *testing.B) {
+			c := newCycleTape(b, core.FeedMBP, cycleTest)
+			c.publish(0, 1, 1, 2, 3, 4)
+			ts := 1.0
+			for range drops {
+				c.e.ObserveCaptureLoss(1)
+				c.mktdata(ts)
+				ts += 0.01
+			}
+			// mktdata goes on, so each group is judged when it completes.
+			c.mktdata(ts)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				c.snapAt(ts, uint32(i%4)+1, 0)
+				ts += 0.5
+			}
+		})
+	}
+}
+
+// More than maxSnapStamps capture drops in one era must not hide a later
+// violation. 1,100 drops come before 1,100 s, the snapshot port stops at
+// 1,200 s, and mktdata goes on to 2,000 s: the 800 s tail is a violation.
+func TestSnapCycleManyCaptureDrops(t *testing.T) {
+	for _, drops := range []int{1000, 1100} {
+		t.Run(fmt.Sprintf("drops=%d", drops), func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.publish(0, 1, 1)
+			for i := 0; i < 1200; i++ {
+				if i < drops {
+					c.e.ObserveCaptureLoss(1)
+				}
+				c.mktdata(float64(i))
+				if i%5 == 0 {
+					c.snapAt(float64(i), 1, c.next(srcA, core.PortMktData)-1)
+				}
+			}
+			for ts := 1200.0; ts <= 2000; ts += 5 {
+				c.mktdata(ts)
+			}
+			got := countCycle(t, c.end())
+			if got.viol != 1 || len(got.unver) != 0 {
+				t.Errorf("%d drops, then an 800 s tail: %d violation(s), unverifiable %v; want 1 and none", drops, got.viol, got.unver)
+			}
+		})
+	}
+}
+
+// The work for one snapshot group does not grow with the capture drops of the
+// era: after 1,100 drops a group allocates about what it does with none.
+func TestSnapCycleCostDoesNotGrowWithDrops(t *testing.T) {
+	allocs := func(drops int) float64 {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2, 3, 4)
+		ts := 1.0
+		for range drops {
+			c.e.ObserveCaptureLoss(1)
+			c.mktdata(ts)
+			ts += 0.01
+		}
+		c.mktdata(ts)
+		i := 0
+		return testing.AllocsPerRun(200, func() {
+			c.snapAt(ts, uint32(i%4)+1, 0)
+			ts += 0.5
+			i++
+		})
+	}
+	clean, lossy := allocs(0), allocs(1100)
+	if lossy > clean+2 {
+		t.Errorf("allocations per snapshot group: %v with no drop, %v after 1,100 drops", clean, lossy)
+	}
+}
+
+// The capture can see an era start that is the first era it sees for the
+// publisher: a new publisher, or one that took over on a new address. Its
+// Sequence Numbers start at 0, and its first set gets two cycles, as after a
+// restart. A loop that starts too late still violates.
+func TestSnapCycleFirstStartInTheCapture(t *testing.T) {
+	loop := func(c *cycleTape, src netip.Addr, start float64) {
+		for i := 0; i < 10; i++ {
+			b := start + float64(i)*9
+			c.snapFrom(src, b, 1, uint64(i))
+			c.snapFrom(src, b+3, 2, uint64(i))
+			c.snapFrom(src, b+6, 3, uint64(i))
+		}
+	}
+	violations := func(fs []core.Finding, src netip.Addr) int {
+		n := 0
+		for _, f := range fs {
+			if f.Status == core.Violation && f.SourceAddr == src {
+				n++
+			}
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		start float64
+		want  int
+	}{{105, 0}, {125, 3}} {
+		t.Run(fmt.Sprintf("new publisher, loop at %vs", tc.start), func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.base = 0
+			c.publish(100, 1, 1, 2, 3)
+			loop(c, srcA, tc.start)
+			if got := violations(c.end(), srcA); got != tc.want {
+				t.Errorf("first start: %d violation(s), want %d", got, tc.want)
+			}
+		})
+		t.Run(fmt.Sprintf("failover to a new address, loop at %vs", tc.start), func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.publish(0, 1, 1, 2, 3)
+			loop(c, srcA, 1)
+			c.base = 0
+			c.publishFrom(srcB, 100, 1, 1, 2, 3)
+			loop(c, srcB, tc.start)
+			if got := violations(c.end(), srcB); got != tc.want {
+				t.Errorf("failover: %d violation(s), want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A silent era is judged on its own set, also after later restarts replaced
+// that set: 3 violations, never cold_start.
+func TestSnapCycleSilentEraBeforeRestarts(t *testing.T) {
+	for _, restarts := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("restarts=%d", restarts), func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.publish(0, 1, 1, 2, 3)
+			for ts := 0.0; ts <= 300; ts += 10 {
+				c.mktdata(ts)
+			}
+			at := 400.0
+			for range restarts {
+				c.newEra()
+				c.publish(at, 1, 1, 2, 3)
+				for i := 0; i < 4; i++ {
+					b := at + 1 + float64(i)*9
+					c.mktdata(b)
+					c.snapAt(b, 1, uint64(i))
+					c.snapAt(b+3, 2, uint64(i))
+					c.snapAt(b+6, 3, uint64(i))
+				}
+				at += 100
+			}
+			got := countCycle(t, c.end())
+			if got.viol != 3 || got.unver[core.ReasonColdStart] != 0 {
+				t.Errorf("dead snapshot port, then %d restart(s): %d violation(s), unverifiable %v; want 3 and no cold_start",
+					restarts, got.viol, got.unver)
+			}
+		})
+	}
 }

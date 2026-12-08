@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
@@ -122,7 +123,7 @@ type snapCycleState struct {
 	captureLossNow uint64
 	// gaps holds the spans of Send Timestamps in which the snapshot port lost
 	// datagrams, in order. See snapCycleLossIn.
-	gaps []snapGap
+	gaps gapSet
 	// open is the snapshot group in flight on this instance, for the
 	// market-by-price feed. The engine's own open group is keyed by channel and
 	// shared by every publisher of it, so it cannot say which publisher
@@ -228,18 +229,71 @@ type snapClockEra struct {
 	// mktdata and snapshot are true once a datagram of the era came on that port.
 	// judged is true once snapCycleSilent has judged the era.
 	mktdata, snapshot, judged bool
-	// stamps holds, for each capture-loss count stamped on a datagram of the
-	// era, the Send Timestamp range of those datagrams. An admitted drop lies
-	// between the datagrams stamped before it and the ones stamped after it.
-	// Bounded by maxSnapStamps: past it, overflow is the Send Timestamp from
-	// which any time can hold a drop.
-	stamps   map[uint64][2]uint64
-	overflow uint64
-	overSet  bool
+	// started is true when a datagram of the era had Sequence Number 0: the
+	// capture saw the publisher start the era (a publisher start resets each
+	// port's series to 0).
+	started bool
+	// stamps holds the capture-loss counts stamped on the datagrams of the era,
+	// in order, with what places each admitted drop in time. capGaps holds those
+	// places. See snapStamp and snapCycleStamp.
+	stamps  []snapStamp
+	capGaps gapSet
 }
 
-// maxSnapStamps bounds the capture-loss counts one era keeps.
+// snapStamp is one capture-loss count k stamped on datagrams of an era. lo and
+// hi are the Send Timestamp range of those datagrams. from and to place the
+// drops between the count before k and k: from is the latest Send Timestamp
+// stamped with a lower count, and to the earliest stamped with k or a higher
+// one. A lost datagram was sent between the two. For the first count they are
+// unused.
+type snapStamp struct {
+	k        uint64
+	lo, hi   uint64
+	from, to uint64
+}
+
+// maxSnapStamps bounds the capture-loss counts one era keeps. Past it the two
+// oldest merge: the drops between them are already in capGaps, and stay there.
 const maxSnapStamps = 1024
+
+// gapSet is a set of gaps kept sorted and disjoint: a gap added over others
+// merges with them. A query is a binary search, so its cost does not grow with
+// the number of gaps.
+type gapSet struct {
+	g []snapGap
+}
+
+// add adds n, merged with every gap it overlaps or touches. Past maxSnapGaps the
+// two oldest gaps merge into one closed span, which can only make more verdicts
+// unverifiable.
+func (s *gapSet) add(n snapGap) {
+	if n.from > n.to {
+		n.from, n.to = n.to, n.from
+	}
+	i := sort.Search(len(s.g), func(i int) bool { return s.g[i].to >= n.from })
+	j := i
+	for j < len(s.g) && s.g[j].from <= n.to {
+		n.from, n.to = min(n.from, s.g[j].from), max(n.to, s.g[j].to)
+		n.capture = n.capture || s.g[j].capture
+		j++
+	}
+	s.g = slices.Replace(s.g, i, j, n)
+	if len(s.g) > maxSnapGaps {
+		a, b := s.g[0], s.g[1]
+		s.g[1] = snapGap{from: a.from, to: b.to, capture: a.capture || b.capture}
+		s.g = slices.Delete(s.g, 0, 1)
+	}
+}
+
+// overlap returns the gaps that overlap the span from from to to, in order.
+func (s *gapSet) overlap(from, to uint64) []snapGap {
+	i := sort.Search(len(s.g), func(i int) bool { return s.g[i].to > from })
+	j := sort.Search(len(s.g), func(i int) bool { return s.g[i].from >= to })
+	if j < i {
+		j = i
+	}
+	return s.g[i:j]
+}
 
 // maxSnapClockEras bounds the eras one snapClock keeps. Only the era a snapshot
 // port is in, or has just left, is read.
@@ -277,7 +331,7 @@ func snapCycleHint(ch uint8) string {
 // port, in its era, with the capture-loss count stamped on it. It widens the
 // snapshot cycle window (see snapWindow) and places admitted capture drops in
 // time (see snapCaptureGaps).
-func (e *Engine) snapCycleTouch(pt *portTracker, port core.Port, ch uint8, sendTS uint64) {
+func (e *Engine) snapCycleTouch(pt *portTracker, port core.Port, ch uint8, seq, sendTS uint64) {
 	if e.snapCycle(ch) == 0 {
 		return
 	}
@@ -303,7 +357,7 @@ func (e *Engine) snapCycleTouch(pt *portTracker, port core.Port, ch uint8, sendT
 			e.snapCycleSilent(k, c.orderID, old, c.eras[old])
 			delete(c.eras, old)
 		}
-		r = &snapClockEra{first: sendTS, last: sendTS, stamps: make(map[uint64][2]uint64)}
+		r = &snapClockEra{first: sendTS, last: sendTS}
 		c.eras[pt.eraPos] = r
 	}
 	r.first, r.last = min(r.first, sendTS), max(r.last, sendTS)
@@ -313,13 +367,59 @@ func (e *Engine) snapCycleTouch(pt *portTracker, port core.Port, ch uint8, sendT
 	case core.PortSnapshot:
 		r.snapshot = true
 	}
-	stamp := e.curCaptureEpoch
-	if sr, ok := r.stamps[stamp]; ok {
-		r.stamps[stamp] = [2]uint64{min(sr[0], sendTS), max(sr[1], sendTS)}
-	} else if len(r.stamps) < maxSnapStamps {
-		r.stamps[stamp] = [2]uint64{sendTS, sendTS}
-	} else if !r.overSet || sendTS < r.overflow {
-		r.overflow, r.overSet = sendTS, true
+	if seq == 0 {
+		r.started = true
+	}
+	r.stamp(e.curCaptureEpoch, sendTS)
+}
+
+// stamp records a datagram of the era sent at ts and stamped with capture-loss
+// count k, and widens the places of the drops it bounds. from rises with the
+// count and so does to, so each loop stops at the first place it does not
+// change: the cost of a datagram does not grow with the number of counts.
+func (r *snapClockEra) stamp(k, ts uint64) {
+	i, found := slices.BinarySearchFunc(r.stamps, k, func(a snapStamp, k uint64) int {
+		switch {
+		case a.k < k:
+			return -1
+		case a.k > k:
+			return 1
+		}
+		return 0
+	})
+	if found {
+		r.stamps[i].lo, r.stamps[i].hi = min(r.stamps[i].lo, ts), max(r.stamps[i].hi, ts)
+	} else {
+		n := snapStamp{k: k, lo: ts, hi: ts, to: ts}
+		if i > 0 {
+			for _, p := range r.stamps[:i] {
+				n.from = max(n.from, p.hi)
+			}
+			for _, q := range r.stamps[i:] {
+				n.to = min(n.to, q.lo)
+			}
+		}
+		r.stamps = slices.Insert(r.stamps, i, n)
+		if i > 0 {
+			r.capGaps.add(snapGap{from: n.from, to: n.to, capture: true})
+		}
+	}
+	// A count at or below k: its drops came before this datagram, which was
+	// sent at ts.
+	for j := i; j > 0 && r.stamps[j].to > ts; j-- {
+		r.stamps[j].to = ts
+		r.capGaps.add(snapGap{from: r.stamps[j].from, to: ts, capture: true})
+	}
+	// A count above k: its drops came after this datagram.
+	for j := i + 1; j < len(r.stamps) && r.stamps[j].from < ts; j++ {
+		r.stamps[j].from = ts
+		r.capGaps.add(snapGap{from: ts, to: r.stamps[j].to, capture: true})
+	}
+	if len(r.stamps) > maxSnapStamps {
+		a, b := r.stamps[0], r.stamps[1]
+		b.lo, b.hi = min(a.lo, b.lo), max(a.hi, b.hi)
+		r.stamps[1] = b
+		r.stamps = slices.Delete(r.stamps, 0, 1)
 	}
 }
 
@@ -332,47 +432,13 @@ func (e *Engine) snapClockEraOf(src netip.Addr, ch uint8, orderID, eraPos uint64
 	return nil
 }
 
-// snapCaptureGaps returns the spans in which the capture's admitted drops can
-// have lost a datagram of the publisher in era r. A drop that the capture
-// admitted between two datagrams of the publisher lies between the latest Send
-// Timestamp stamped before it and the earliest stamped after it. A drop admitted
-// after the publisher's last classified datagram lies after it.
-func (e *Engine) snapCaptureGaps(r *snapClockEra) []snapGap {
-	if r == nil || len(r.stamps) == 0 {
-		return nil
+// snapCaptureOpen returns the place of a drop that the capture admitted after
+// the publisher's last datagram of era r: after that datagram.
+func (e *Engine) snapCaptureOpen(r *snapClockEra) (snapGap, bool) {
+	if r == nil || len(r.stamps) == 0 || !e.captureLossSince(r.stamps[len(r.stamps)-1].k) {
+		return snapGap{}, false
 	}
-	keys := slices.Sorted(maps.Keys(r.stamps))
-	var out []snapGap
-	// before[i] is the latest Send Timestamp stamped with keys[:i+1]; after[i]
-	// the earliest stamped with keys[i:].
-	before := make([]uint64, len(keys))
-	after := make([]uint64, len(keys))
-	for i, k := range keys {
-		before[i] = r.stamps[k][1]
-		if i > 0 {
-			before[i] = max(before[i], before[i-1])
-		}
-	}
-	for i := len(keys) - 1; i >= 0; i-- {
-		after[i] = r.stamps[keys[i]][0]
-		if i < len(keys)-1 {
-			after[i] = min(after[i], after[i+1])
-		}
-	}
-	for i := 1; i < len(keys); i++ {
-		from, to := before[i-1], after[i]
-		if from > to {
-			from, to = to, from
-		}
-		out = append(out, snapGap{from: from, to: to, capture: true})
-	}
-	if r.overSet {
-		out = append(out, snapGap{from: r.overflow, to: math.MaxUint64, capture: true})
-	}
-	if e.captureLossSince(keys[len(keys)-1]) {
-		out = append(out, snapGap{from: before[len(keys)-1], to: math.MaxUint64, capture: true})
-	}
-	return out
+	return snapGap{from: r.last, to: math.MaxUint64, capture: true}, true
 }
 
 // snapWindow returns the window of the instance whose snapshot-port state is st,
@@ -423,12 +489,7 @@ func (e *Engine) snapCycleObserve(pt *portTracker, f *wire.Frame) {
 }
 
 func (st *snapCycleState) addGap(from, to uint64, capture bool) {
-	st.gaps = append(st.gaps, snapGap{from: from, to: to, capture: capture})
-	if len(st.gaps) > maxSnapGaps {
-		a, b := st.gaps[0], st.gaps[1]
-		st.gaps[1] = snapGap{from: min(a.from, b.from), to: max(a.to, b.to), capture: a.capture || b.capture}
-		st.gaps = st.gaps[1:]
-	}
+	st.gaps.add(snapGap{from: from, to: to, capture: capture})
 }
 
 // snapCycleLossIn decides whether loss stops the verdict on a span from from to
@@ -444,36 +505,47 @@ func (st *snapCycleState) addGap(from, to uint64, capture bool) {
 // gaps. lossy is true when any gap overlaps the span: the interval is then not a
 // clean pass-time sample.
 func (e *Engine) snapCycleLossIn(src netip.Addr, ch uint8, st *snapCycleState, from, to uint64, first, cycle time.Duration) (lossy bool, reason string) {
-	var gaps []snapGap
-	all := e.snapCaptureGaps(e.snapClockEraOf(src, ch, st.orderID, st.eraPos))
-	all = append(all, st.gaps...)
-	for _, g := range all {
-		if g.from < to && g.to > from {
-			gaps = append(gaps, snapGap{from: max(g.from, from), to: min(g.to, to), capture: g.capture})
-		}
+	r := e.snapClockEraOf(src, ch, st.orderID, st.eraPos)
+	seqGaps := st.gaps.overlap(from, to)
+	var capGaps []snapGap
+	if r != nil {
+		capGaps = r.capGaps.overlap(from, to)
 	}
-	if len(gaps) == 0 {
+	open, hasOpen := e.snapCaptureOpen(r)
+	hasOpen = hasOpen && open.from < to && open.to > from
+	if len(seqGaps) == 0 && len(capGaps) == 0 && !hasOpen {
 		return false, ""
 	}
-	slices.SortFunc(gaps, func(a, b snapGap) int {
-		switch {
-		case a.from < b.from:
-			return -1
-		case a.from > b.from:
-			return 1
-		}
-		return 0
-	})
-	captured := false
+	if to <= from || time.Duration(to-from) <= first {
+		// Within its limit: only lossy is read.
+		return true, ""
+	}
+	captured := len(capGaps) > 0 || hasOpen
+	// Walk the gaps of both sets in order of start, the open one last.
 	at, limit := from, first
-	for _, g := range gaps {
-		captured = captured || g.capture
+	step := func(g snapGap) bool {
+		g.from, g.to = max(g.from, from), min(g.to, to)
 		if g.from > at && time.Duration(g.from-at) > limit {
-			return true, ""
+			return true
 		}
 		if g.to > at {
 			at, limit = g.to, cycle
 		}
+		return false
+	}
+	for len(seqGaps) > 0 || len(capGaps) > 0 {
+		var g snapGap
+		if len(capGaps) == 0 || (len(seqGaps) > 0 && seqGaps[0].from <= capGaps[0].from) {
+			g, seqGaps = seqGaps[0], seqGaps[1:]
+		} else {
+			g, capGaps = capGaps[0], capGaps[1:]
+		}
+		if step(g) {
+			return true, ""
+		}
+	}
+	if hasOpen && step(open) {
+		return true, ""
 	}
 	if to > at && time.Duration(to-at) > limit {
 		return true, ""
@@ -768,22 +840,36 @@ func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, in
 }
 
 // snapClockFrom is snapCycleClock for an instrument that entered the set at
-// admitted (0 for the first set of the era). An era that started in the capture
-// (eraPos past the first of its era order) gives its first set two cycles too.
+// admitted (0 for the first set of the era). An era whose start the capture saw
+// (snapEraStarted) gives its first set two cycles too.
 func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (uint64, time.Duration) {
 	cycle := e.snapCycle(ch)
 	wStart, _ := e.snapWindow(src, ch, st)
 	switch {
 	case admitted > wStart:
 		return admitted, 2 * cycle
-	case st.eraPos > 1:
-		// The era started in the capture: the publisher restarted. Its window
-		// starts at its first datagram of the era, which can be reference data
-		// sent before its snapshot loop starts, so its first cycle can end only
-		// after the cycle in progress.
+	case e.snapEraStarted(src, ch, st):
+		// The capture saw the publisher start the era. Its window starts at its
+		// first datagram of the era, which can be reference data sent before its
+		// snapshot loop starts, so its first cycle can end only after the cycle
+		// in progress.
 		return wStart, 2 * cycle
 	}
 	return wStart, cycle
+}
+
+// snapEraStarted reports whether the capture saw the publisher start the era of
+// st: the era follows another era of the publisher in the capture (a restart),
+// or a datagram of the era had Sequence Number 0. Each port's series starts at
+// 0, and resets to 0 when the Reset Count changes, so a 0 marks the start of the
+// era for a new publisher, a publisher that took over on a new address, or a
+// restart.
+func (e *Engine) snapEraStarted(src netip.Addr, ch uint8, st *snapCycleState) bool {
+	if st.eraPos > 1 {
+		return true
+	}
+	r := e.snapClockEraOf(src, ch, st.orderID, st.eraPos)
+	return r != nil && r.started
 }
 
 // snapSetEraFor returns the set of the refdata instance k in the era of its
@@ -804,6 +890,9 @@ func (e *Engine) snapSetEraFor(k refdataKey) *snapSetEra {
 		e.snapCycleSets[k] = s
 	}
 	if s.cur == nil || s.cur.orderID != orderID || s.cur.eraPos != eraPos {
+		// The set of the era before the previous one leaves now. A silent era
+		// that reads it is judged first, while it is still here.
+		e.snapCycleSilentSet(k, s.prev)
 		s.prev, s.cur = s.cur, &snapSetEra{orderID: orderID, eraPos: eraPos}
 	}
 	return s.cur
@@ -825,6 +914,10 @@ func (e *Engine) snapCycleSummary(k refdataKey, seq uint16, sendTS uint64) {
 // snapCycleDropSet forgets the set of a refdata instance whose state the engine
 // dropped (refdataState.drop). A set with no state behind it no longer applies.
 func (e *Engine) snapCycleDropSet(k refdataKey) {
+	if s := e.snapCycleSets[k]; s != nil {
+		e.snapCycleSilentSet(k, s.prev)
+		e.snapCycleSilentSet(k, s.cur)
+	}
 	delete(e.snapCycleSets, k)
 	if e.snapCycleLatest[k.ch] == k {
 		delete(e.snapCycleLatest, k.ch)
@@ -1094,6 +1187,17 @@ func (e *Engine) snapCycleEndRun() {
 		e.snapCycleSilentAll(k, e.snapClocks[k])
 	}
 	e.curSrc = netip.Addr{}
+}
+
+// snapCycleSilentSet judges the silent era of publisher k that reads set, if
+// there is one, before set is dropped.
+func (e *Engine) snapCycleSilentSet(k refdataKey, set *snapSetEra) {
+	if set == nil || e.snapCycle(k.ch) == 0 {
+		return
+	}
+	if c := e.snapClocks[k]; c != nil && c.orderID == set.orderID {
+		e.snapCycleSilent(k, c.orderID, set.eraPos, c.eras[set.eraPos])
+	}
 }
 
 // snapCycleSilentAll judges each era of clock c that snapCycleSilent judges.
