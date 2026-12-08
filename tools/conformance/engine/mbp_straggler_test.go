@@ -29,7 +29,7 @@ func runMBPWindowed(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 }
 
 // mbpEnterEra gives the refdata port enough heartbeats of one era that the first
-// of them leaves the reorder buffer and is classified. That first frame wipes the
+// of them leaves the reorder buffer and is classified. That first datagram wipes the
 // channel's state for the new era.
 func mbpEnterEra(ch, reset uint8) []mbpStep {
 	hb := func(b *wb.Body) { b.U32(0).U64(0).Pad(4) }
@@ -114,5 +114,59 @@ func TestMBPOldEraGroupTailAfterWipeIsTransition(t *testing.T) {
 	}
 	if n := countByReason(fs, "MBP.SNAP.GROUP_STRUCTURE", core.ReasonLoss); n != 0 {
 		t.Errorf("no datagram was lost: got %d Unverifiable (loss), want 0", n)
+	}
+}
+
+// A port that has not advanced classifies its old-era datagrams one at a time as
+// its reorder buffer overflows. The current-era datagrams of another port come
+// between them. Those must not end the straggler state: the old-era group must
+// keep its SnapshotBegin, complete, and not leave its tail as orphans.
+func TestMBPOldEraGroupSurvivesInterleavedCurrentEraDatagrams(t *testing.T) {
+	const ch = 1
+	hb := func(b *wb.Body) { b.U32(0).U64(0).Pad(4) }
+	var steps []mbpStep
+	snapSeq := uint64(0)
+	snap := func(typ, length uint8, flags uint16, body func(*wb.Body)) {
+		steps = append(steps, mbpFrame(core.PortSnapshot, snapSeq, ch, 4, typ, length, flags, body))
+		snapSeq++
+	}
+	mktSeq := uint64(0)
+	mkt := func() {
+		steps = append(steps, mbpFrame(core.PortMktData, mktSeq, ch, 2, wire.TypeHeartbeat, 16, 0, hb))
+		mktSeq++
+	}
+	// The snapshot port fills its buffer with era-4 datagrams.
+	for i := 0; i < 8; i++ {
+		snap(wire.TypeHeartbeat, 16, 0, hb)
+	}
+	// Refdata enters era 2 and wipes the channel. Mktdata fills its buffer in era 2.
+	steps = append(steps, mbpEnterEra(ch, 2)...)
+	for i := 0; i < 8; i++ {
+		mkt()
+	}
+	// The snapshot port is still in era 4. Each datagram it receives now pushes
+	// one era-4 datagram out of its buffer, and a mktdata datagram of era 2 is
+	// classified between each two of them.
+	snap(wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 10, 1, 7, 500, 0))
+	mkt()
+	snap(wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1000, 5, mbpClearSideBid))
+	mkt()
+	snap(wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 10, 7))
+	mkt()
+	for i := 0; i < 8; i++ {
+		snap(wire.TypeHeartbeat, 16, 0, hb)
+		mkt()
+	}
+
+	e, fs := runMBPWindowed(t, steps)
+	if viol, unver := countByStatus(t, fs, "MBP.SNAP.GROUP_STRUCTURE"); viol != 0 || unver != 0 {
+		t.Errorf("an old-era group interleaved with current-era datagrams: got %d Violation / %d Unverifiable, want 0 / 0",
+			viol, unver)
+	}
+	if n := countByReason(fs, "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", core.ReasonColdStart); n != 1 {
+		t.Errorf("the old-era group did not complete in the straggler state: got %d cold_start finding(s), want 1", n)
+	}
+	if _, ok := e.mbp.instr[mbpInstrKey{ch: ch, instrID: 1}]; ok {
+		t.Error("instrument 1: the old-era group reached the new era's state")
 	}
 }

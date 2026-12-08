@@ -381,6 +381,8 @@ func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
 	}
 	e.mbp.leftCount[ch] = last
 	e.mbp.wipeChannel(ch)
+	// The stragglers of an earlier era end with the era after it.
+	e.closeMBPStraggler(ch)
 	if port == core.PortSnapshot {
 		return
 	}
@@ -413,9 +415,15 @@ type mbpStraggler struct {
 // (selectMBOForDatagram). Its rules still report an outcome, the datagrams of one
 // old-era group find each other, and the state of the new era does not change.
 // The history before the wipe is gone, so a straggler is graded as at cold start.
+//
+// **The straggler state lives until the next wipe of the channel, a straggler of
+// another era, or the end of the run.** A current-era datagram does not end it. A
+// port that has not advanced classifies its old-era datagrams one at a time as its
+// reorder buffer overflows, and the current-era datagrams of the other ports come
+// between them. If a current-era datagram ended the state, the tail of an old-era
+// group would lose its SnapshotBegin and skip the group checks.
 func (e *Engine) withMBPEra(ch uint8, fn func()) {
 	if !e.mbpStale {
-		e.closeMBPStraggler(ch)
 		fn()
 		return
 	}
