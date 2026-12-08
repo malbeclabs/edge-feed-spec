@@ -3,8 +3,10 @@ package report
 import (
 	"cmp"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
 )
@@ -50,6 +52,24 @@ type Meta struct {
 	// coverage behind an empty report is lower than it looks, and reading the
 	// figure out of the segment manifest by hand was the only check there was.
 	CaptureDrops uint64
+	// SnapshotPasses is the observed pass time of each snapshot-port channel
+	// instance (engine.Engine.SnapshotPasses). Empty unless the run sets
+	// --expect-snapshot-cycle. Only the rule report writes it.
+	SnapshotPasses []SnapshotPass
+}
+
+// SnapshotPass is the observed pass time of one snapshot-port channel instance:
+// the intervals between consecutive periodic snapshots of one instrument, in
+// every era of the run. An interval with loss between its two ends is not
+// counted.
+type SnapshotPass struct {
+	SourceAddr netip.Addr
+	ChannelID  uint8
+	// Intervals is the number of intervals observed.
+	Intervals uint64
+	// P50 is the median interval. Past a bound the engine samples the intervals,
+	// so P50 is then an estimate. Max is exact.
+	P50, Max time.Duration
 }
 
 // JSONReport marshals the aggregator's per-rule status counts to the given file path.

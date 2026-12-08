@@ -73,6 +73,10 @@ var Rules = []RuleMeta{
 	{"MBP.DELTA.ABSOLUTE_APPLY", Must, 2, StateInstanceCounters, mbpOnly, false},
 	{"MBP.SNAP.GROUP_STRUCTURE", Must, 2, StateSnapshotGroup, mbpOnly, false},
 	{"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", Must, 2, StateFullBook, mbpOnly, false},
+	// The snapshot cycle period (Snapshot Stream, item 4), one rule for each feed
+	// because each reads its own feed's snapshot groups. The state is on the
+	// snapshot-port tracker of one channel instance (engine/snapcycle.go).
+	{"MBP.SNAP.CYCLE_PERIOD", Must, 2, StateInstanceCounters, mbpOnly, true},
 	// --- MBO referential integrity (consumer, order_id_set) ---
 	{"REF.EXEC_DANGLING_ORDER", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.CANCEL_DANGLING_ORDER", Must, 2, StateMBOInstance, mboOnly, false},
@@ -102,6 +106,7 @@ var Rules = []RuleMeta{
 	{"SNAP.LAST_INSTRUMENT_SEQ_CONSISTENT_WITH_DELTAS", Must, 2, StateMBOInstance, mboOnly, false},
 	{"SNAP.ANCHOR_LE_OR_GT_LAST_APPLIED_HANDLING", Info, 2, StateMBOInstance, mboOnly, false},
 	{"SNAP.ROUND_ROBIN_COVERS_MANIFEST", Should, 2, StateMBOInstance, mboOnly, false},
+	{"SNAP.CYCLE_PERIOD", Must, 2, StateInstanceCounters, mboOnly, true},
 	{"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", Must, 2, StateMBOInstance, mboOnly, false},
 	{"RESET.SNAPSHOT_FOLLOWS", Must, 2, StateMBOInstance, mboOnly, false},
 	{"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET", Must, 2, StateMBOInstance, mboOnly, false},
@@ -186,6 +191,10 @@ var conditionalExec = map[string]struct{}{
 	"REFDATA.DEFINITION_CYCLE_COVERAGE": {},
 	"REFDATA.NO_BURST_DEFINITIONS":      {},
 	"REFDATA.NEVER_REACHES_READY":       {},
+	// The snapshot cycle period: each interval, head and open tail is one
+	// opportunity, and a window shorter than the cycle is insufficient_window.
+	"SNAP.CYCLE_PERIOD":     {},
+	"MBP.SNAP.CYCLE_PERIOD": {},
 	// Strike continuity: each accepted definition is one opportunity, and there is
 	// nothing to compare it with until the instrument has an earlier definition.
 	"STRIKE.PRESENCE_STABLE":   {},
@@ -219,6 +228,7 @@ func ConditionalExec(id string) bool { _, ok := conditionalExec[id]; return ok }
 // path and from EndRun, where it already downgrades to NA on an unbound snapshot
 // port, so listing it would double-report.
 var snapshotDriven = map[string]struct{}{
+	"MBP.SNAP.CYCLE_PERIOD":                           {},
 	"MBP.SNAP.GROUP_STRUCTURE":                        {},
 	"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT":    {},
 	"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET":    {},
@@ -226,6 +236,7 @@ var snapshotDriven = map[string]struct{}{
 	"SNAP.ANCHOR_LE_OR_GT_LAST_APPLIED_HANDLING":      {},
 	"SNAP.ANCHOR_MONOTONIC_PER_INSTRUMENT":            {},
 	"SNAP.BEGIN_ORDER_END_GROUPING":                   {},
+	"SNAP.CYCLE_PERIOD":                               {},
 	"SNAP.EMPTY_BOOK_WELL_FORMED":                     {},
 	"SNAP.END_FIELDS_MATCH_BEGIN":                     {},
 	"SNAP.LAST_INSTRUMENT_SEQ_CONSISTENT_WITH_DELTAS": {},

@@ -459,6 +459,9 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// The reset discards level state and requires a recovery snapshot
 			// before deltas resume, so the reconstruction restarts from there.
 			in.restart()
+			// The recovery snapshot is out of cycle: MBP.SNAP.CYCLE_PERIOD does not
+			// count it as a periodic one.
+			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m))
 			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
 			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
 			if open := e.mbp.open[ch]; open != nil && open.key == k {
@@ -836,6 +839,11 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 		return
 	}
 	delete(e.mbp.open, ch)
+	// MBP.SNAP.CYCLE_PERIOD: a group whose End names its own instrument completed
+	// a snapshot of that instrument, whatever its contents.
+	if instrID == open.key.instrID {
+		e.snapCycleComplete(ch, instrID, open.anchor, seq)
+	}
 
 	// A subscriber discards the group unless the End matches the Begin on all
 	// three fields AND the level count matches exactly. Each is checked so the

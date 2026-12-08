@@ -43,6 +43,8 @@ type Config struct {
 //	REFDATA.NEVER_REACHES_READY     → ExpectManifestCadence + ExpectDefinitionCycle
 //	REFDATA.NO_BURST_DEFINITIONS    → ExpectDefinitionCycle
 //	HEARTBEAT.CADENCE               → ExpectHeartbeat
+//	SNAP.CYCLE_PERIOD               → ExpectSnapshotCycle
+//	MBP.SNAP.CYCLE_PERIOD           → ExpectSnapshotCycle
 func (c Config) Configured(ruleID string) bool {
 	switch ruleID {
 	case "REFDATA.MANIFEST_CADENCE":
@@ -59,6 +61,8 @@ func (c Config) Configured(ruleID string) bool {
 		return c.ExpectDefinitionCycle > 0
 	case "HEARTBEAT.CADENCE":
 		return c.ExpectHeartbeat > 0
+	case "SNAP.CYCLE_PERIOD", "MBP.SNAP.CYCLE_PERIOD":
+		return c.ExpectSnapshotCycle > 0
 	default:
 		return false
 	}

@@ -51,7 +51,10 @@ const (
 	// It lives on engine.portTracker: the sequence series, the Reset Count, the
 	// Send Timestamp baseline and the Heartbeat baseline. A tier-2 rule that reads
 	// only the message in front of it is also of this kind, because it judges
-	// one path and a tier-2 rule cannot be StateNone.
+	// one path and a tier-2 rule cannot be StateNone. The snapshot cycle rules
+	// (SNAP.CYCLE_PERIOD, MBP.SNAP.CYCLE_PERIOD) are of this kind too: their clock
+	// is on the snapshot port's portTracker. They also read the channel's
+	// published set, which only removes instruments from judgment.
 	StateInstanceCounters
 	// StateMBOInstance is the market-by-order state, which engine.mbos keys on
 	// (source IP address, Channel ID): the per-instrument sequence, the Batch ID,
@@ -88,6 +91,9 @@ const (
 //     Count as the two things an instance owns. Two publishers that serve one
 //     channel each advance their own. MBP.DELTA.ABSOLUTE_APPLY is also of this
 //     kind: it reads the fields of one message and no state between messages.
+//     So are the snapshot cycle rules: the glossary names the snapshot cycle as
+//     the third thing an instance owns, and its clock is on the tracker of the
+//     snapshot port.
 //   - StateCounters is state that engine.mbp keys on the channel, or on the
 //     channel and the instrument: the per-instrument sequence and the snapshot
 //     anchors. Two publishers that serve one channel advance the same counter.

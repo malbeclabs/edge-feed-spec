@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
 )
@@ -417,5 +418,58 @@ func TestRuleReportMergesTheSmallestGap(t *testing.T) {
 		if !got[want] {
 			t.Errorf("no range %+v; the pair with the smallest gap must merge, and no other", want)
 		}
+	}
+}
+
+// TestRuleReportSnapshotPass checks the snapshot_pass field: absent when the run
+// observed no pass time, so a report without --expect-snapshot-cycle has the
+// same shape as before, and one entry for each instance with its pass time in
+// seconds when it did.
+func TestRuleReportSnapshotPass(t *testing.T) {
+	write := func(meta Meta) map[string]json.RawMessage {
+		t.Helper()
+		r := NewRuleReport(core.FeedMBP, rrPorts)
+		r.Record(placed("A.RULE", core.Pass, core.PortSnapshot, 1, 10))
+		path := filepath.Join(t.TempDir(), "rule-report.json")
+		if err := WriteRuleReport(r, path, meta); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRuleReportShape(t, data, "mbp")
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	if doc := write(Meta{}); doc["snapshot_pass"] != nil {
+		t.Errorf("snapshot_pass present with no observation: %s", doc["snapshot_pass"])
+	}
+
+	doc := write(Meta{SnapshotPasses: []SnapshotPass{{SourceAddr: rrSrc, ChannelID: 3, Intervals: 7,
+		P50: 9500 * time.Millisecond, Max: 72 * time.Second}}})
+	var got []struct {
+		Instance struct {
+			SourceAddr string `json:"source_addr"`
+			ChannelID  uint8  `json:"channel_id"`
+			DstPort    uint16 `json:"dst_port"`
+		} `json:"instance"`
+		Intervals  uint64  `json:"intervals"`
+		P50Seconds float64 `json:"p50_seconds"`
+		MaxSeconds float64 `json:"max_seconds"`
+	}
+	if err := json.Unmarshal(doc["snapshot_pass"], &got); err != nil {
+		t.Fatalf("snapshot_pass does not decode: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("snapshot_pass: %d entries, want 1", len(got))
+	}
+	g := got[0]
+	if g.Instance.SourceAddr != rrSrc.String() || g.Instance.ChannelID != 3 || g.Instance.DstPort != 40002 ||
+		g.Intervals != 7 || g.P50Seconds != 9.5 || g.MaxSeconds != 72 {
+		t.Errorf("snapshot_pass entry %+v, want %v channel 3 port 40002, 7 intervals, p50 9.5, max 72", g, rrSrc)
 	}
 }

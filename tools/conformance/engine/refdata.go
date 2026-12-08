@@ -1026,6 +1026,9 @@ func (rs *refdataState) onInstrumentDef(k refdataKey, instrID uint32, manifestSe
 		// set so it can drop trackers for instruments removed by the seq bump.
 		// Only trackers for this refdata channel are pruned.
 		rs.notifyMBO(k, s.setSnapshot)
+		// The snapshot cycle rules read the same set, and the moment each
+		// instrument entered it.
+		rs.e.snapCycleManifest(k.ch, s.setSnapshot, sendTS)
 	}
 
 	// Task 15: track def retransmissions for DEFINITION_CYCLE_COVERAGE and

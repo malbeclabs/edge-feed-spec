@@ -177,6 +177,10 @@ type portTracker struct {
 	// longer than the reorder window is not: it is the channel's current series,
 	// and the port enters its era (see enqueue).
 	stragglers int
+	// snapCycle is the snapshot cycle state of this instance in its current era,
+	// on the snapshot port only, and only with --expect-snapshot-cycle (see
+	// engine/snapcycle.go). nil until the first accepted datagram of the era.
+	snapCycle *snapCycleState
 	// payloadHashes maps (era,seq) → maphash value for dedup detection within the
 	// bounded eviction window. A 64-bit collision would cause a divergent dup to be
 	// silently dropped; the probability is ~1/2^64 per comparison, acceptable for a

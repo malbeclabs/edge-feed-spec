@@ -1,6 +1,6 @@
 # dz-conformance
 
-A conformance subscriber for edge-feed publishers. Subscribes to one feed (TOB, Midpoint, MBO, or MBP) — live multicast or capture replay, `pcap` or `pcapng` — validates the feed against its subset of a 94-rule catalog drawn from the [edge-feed-spec](../../) (this repo), and returns a CI-friendly exit code. The subset is 32 to 69 rules depending on the feed — see [Rule catalog](#rule-catalog).
+A conformance subscriber for edge-feed publishers. Subscribes to one feed (TOB, Midpoint, MBO, or MBP) — live multicast or capture replay, `pcap` or `pcapng` — validates the feed against its subset of a 96-rule catalog drawn from the [edge-feed-spec](../../) (this repo), and returns a CI-friendly exit code. The subset is 32 to 70 rules depending on the feed — see [Rule catalog](#rule-catalog).
 
 Unlike a production consumer — which is tolerant of publisher quirks (skipping unknown types, ignoring reserved bits, recovering silently from loss) — this tool is **strict by design**: it flags every structural, sequence, and semantic violation its catalog covers, and never excuses one as a quirk. `core/registry.go` is the in-code source of truth for the full rule set.
 
@@ -138,15 +138,15 @@ For the MBO feed the engine reconstructs the order book independently from both 
 
 ## Rule catalog
 
-The full 94-rule catalog — rule ID, severity, tier, applicable feeds — is defined in `core/registry.go` (the in-code source of truth), with one-line per-rule summaries in `core/ruledoc.go`. `core/registry_test.go` and `core/ruledoc_test.go` guarantee the set stays complete and documented.
+The full 96-rule catalog — rule ID, severity, tier, applicable feeds — is defined in `core/registry.go` (the in-code source of truth), with one-line per-rule summaries in `core/ruledoc.go`. `core/registry_test.go` and `core/ruledoc_test.go` guarantee the set stays complete and documented.
 
-**No feed sees all 94.** Each rule carries the feeds it applies to, and a run reports only its own feed's subset — `rule_info` publishes exactly that subset at startup, so the denominator is visible before a frame arrives. The split today:
+**No feed sees all 96.** Each rule carries the feeds it applies to, and a run reports only its own feed's subset — `rule_info` publishes exactly that subset at startup, so the denominator is visible before a frame arrives. The split today:
 
 | Feed | Feed-specific rules | Shared rules | Total |
 |------|--------------------:|-------------:|------:|
-| `mbo` | 44 | 25 | 69 |
+| `mbo` | 45 | 25 | 70 |
 | `tob` | 14 | 25 | 39 |
-| `mbp` | 13 | 25 | 38 |
+| `mbp` | 14 | 25 | 39 |
 | `midpoint` | 7 | 25 | 32 |
 
 `TestFeedRuleCounts` pins these numbers against `core.Rules`, so a new feed-scoped rule fails the build until this table is updated with it. The 25 shared rules are the frame/message structural set and the reference-data supplement, which every feed carries identically; `RESET.ANCHOR_SEQ_IS_CURRENT_FRAME` is counted feed-specific for both `mbo` and `mbp`, and the five `STRIKE.*` rules for both `tob` and `mbp`, which is where the totals overlap. The `STRIKE.*` rules belong to the supplement's `StrikeInterval` message, and apply only to the feeds whose spec lists Type ID `0x09`. The market-by-order asymmetry is real rather than an artifact of counting: that feed's rules were written first and its per-order state model admits checks a price-aggregated book has no analogue for (dangling order IDs, overfill, duplicate live adds). What the gap does *not* mean is that the missing market-by-price checks are unwritable — see [Known limitations](#known-limitations).
@@ -263,7 +263,7 @@ With `--pcap`, the tool replays the capture in order and exits when the file is 
 | `--expect-manifest-cadence` | `0` (off) | Expected manifest cadence (e.g. `1s`); enables `REFDATA.MANIFEST_CADENCE` |
 | `--expect-definition-cycle` | `0` (off) | Expected definition-cycle duration; enables `REFDATA.DEFINITION_CYCLE_COVERAGE` |
 | `--expect-heartbeat` | `0` (off) | Expected heartbeat interval; enables `HEARTBEAT.CADENCE` |
-| `--expect-snapshot-cycle` | `0` (off) | Expected snapshot cycle duration (accepted for forward compatibility; wired in Phase 3) |
+| `--expect-snapshot-cycle` | `0` (off) | Expected snapshot cycle period, with the slack you allow included (e.g. `11000ms` for a 10 s cycle); enables `SNAP.CYCLE_PERIOD` (`mbo`) and `MBP.SNAP.CYCLE_PERIOD` (`mbp`). See [Snapshot cycle period](#snapshot-cycle-period) |
 | `--json-report` | | Write a JSON findings report to this path |
 | `--rule-report` | | Write the [rule report](#rule-report) to this path: one entry for each rule outcome on each channel instance, with the sequence range of its evidence |
 | `-v` | `false` | Verbose logging (lowers the stderr threshold to INFO, surfacing `Unverifiable` findings; default is WARN) |
@@ -274,7 +274,24 @@ With `--pcap`, the tool replays the capture in order and exits when the file is 
 
 **Interface note.** On a multi-NIC host, the default IGMP join may use the wrong interface. Pass `--interface doublezero1` (or whatever the GRE tunnel interface is named) to join on the correct one.
 
-**Cadence/cycle flags.** The spec's suggested cadence values (1 s manifest, 30 s definition cycle, 15 s heartbeat) are recommendations, not requirements. These flags let you enforce the value agreed with your publisher. Rules without their corresponding flag set are downgraded to `info` or skipped — they never fire on an assumed hard-coded value.
+**Cadence/cycle flags.** The spec's suggested cadence values (1 s manifest, 30 s definition cycle, 15 s heartbeat) are recommendations, not requirements. These flags let you enforce the value agreed with your publisher. Rules without their corresponding flag set are downgraded to `info` or skipped — they never fire on an assumed hard-coded value. The snapshot cycle period has no default value at all: the spec does not advertise it in-band and says that a subscriber MUST NOT assume one, so without `--expect-snapshot-cycle` the snapshot cycle rules are not evaluated.
+
+### Snapshot cycle period
+
+The market-by-order and market-by-price specs say that a publisher MUST complete one full round-robin cycle, one snapshot for each active instrument, within the configured snapshot cycle period (*Snapshot Stream*, item 4). `SNAP.CYCLE_PERIOD` (`mbo`) and `MBP.SNAP.CYCLE_PERIOD` (`mbp`) check it against `--expect-snapshot-cycle`. The flag value is the limit. Put the slack you allow into it.
+
+- **Each channel instance is judged on its own.** Each publisher of a channel runs its own round robin, so the state is keyed on the snapshot port's channel instance. Two publishers that alternate on one Channel ID do not make each other look fast.
+- **Time is the Send Timestamp** of the snapshot-port datagram that completes a group (its `SnapshotEnd`).
+- **Opportunities.** For each instrument in each era: each interval between two consecutive periodic snapshots (longer than the flag is a `violation`, otherwise a `pass`); the head, from the start of the observed window or from the instrument's entry into the published set, whichever is later, to its first periodic snapshot (reported only when it is longer than the flag); the open tail, from the last periodic snapshot to the last datagram of the window; and an instrument in the published set that the window never snapshotted. The tail is what fails a publisher whose full pass takes longer than the whole capture: no interval closes, but the tails are longer than the flag.
+- **A window shorter than the cycle is not a pass.** An instrument with no closed interval and a tail no longer than the flag is `unverifiable`, reason `insufficient_window`.
+- **A recovery snapshot is not periodic.** The snapshot whose `Anchor Seq` equals an `InstrumentReset`'s new anchor neither closes nor starts an interval. A later snapshot is periodic again.
+- **An instrument that enters the published set mid-run** starts its clock when the set that holds it is frozen. An instrument that leaves the set is no longer judged.
+- **A Reset Count change starts a new window.** The old era's tails are judged against the old era's last datagram.
+- **Loss.** A gap in the instance's snapshot-port Sequence Number series between the two ends of a long interval, a long tail or a long head makes it `unverifiable`, reason `loss` (`capture_loss` when the capture admits the drop). A lost datagram can have carried the snapshot that was due.
+- **No published set.** Without reference data for the channel, an interval between two periodic snapshots is still judged, but a long tail is `unverifiable`, reason `cold_start`: the instrument can have left the set. The instance also gets one `cold_start` that says the set was not observed.
+- **Eviction.** The open tails of an evicted tracker are `unverifiable`, reason `truncated`.
+
+The [rule report](#rule-report) also carries the observed pass time of each instance in `snapshot_pass`.
 
 ## Exit codes
 
@@ -362,6 +379,15 @@ The format is declared. `report_format` is `1`. A reader refuses a number it doe
 - **A bound on placed keys.** A live subscription can see an unbounded number of source IP addresses and eras. The report keeps at most 16,384 keys that name an instance. Past that bound a finding goes into an entry with `"overflow": true`, no `instance` and no `evidence`, and the report counts it in `unplaced_findings`. The counts stay exact. Only the placement is lost.
 - **`count` is the number of findings in the entry.** The counts of all entries for one rule sum to the counts in the JSON report.
 - **`detail` is the message of the earliest finding in the entry's own range.** The engine emits its end-of-run findings in Channel ID and Instrument ID order, so one input gives one report.
+
+- **`snapshot_pass` is the observed pass time of each snapshot-port channel instance.** It is present only when the run sets `--expect-snapshot-cycle` and observed at least one interval. Each entry has the `instance`, the number of `intervals` between two consecutive periodic snapshots of one instrument in every era of the run, and their median and maximum in seconds (`p50_seconds`, `max_seconds`). An interval with loss between its two ends is not counted. Past 4,096 intervals for one instance the median is an estimate from a sample; the maximum stays exact. Use it to size the cycle, which the market-by-price spec says MUST be tuned to the channel's level count.
+
+```json
+"snapshot_pass": [
+  { "instance": { "source_addr": "192.0.2.1", "channel_id": 0, "dst_port": 51000 },
+    "intervals": 9, "p50_seconds": 5.00005766, "max_seconds": 5.000589382 }
+]
+```
 
 `testdata/rule_report_mbp.golden.json` is the rule report of the committed market-by-price capture. A reader in another repository can test against it.
 
@@ -503,7 +529,7 @@ One further gap is a **silence** rather than a conservative downgrade: `HEARTBEA
 
 Two further boundaries are about **scope** — rules that could be written and have not been, rather than rules that hedge:
 
-- **Market-by-price does not yet cover the whole spec.** What it does cover: frame, message-length and port-placement checks across the feed's message types through `tier1.go`; the three `MBP.DELTA.*` rules for per-instrument sequencing and absolute-apply semantics; `MBP.SNAP.GROUP_STRUCTURE`; `RESET.ANCHOR_SEQ_IS_CURRENT_FRAME`; and `MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT`, the deep one. Beyond those, several requirements the spec states normatively have no rule behind them: [Crossed-Book Monitoring](../../market-by-price/spec.md#crossed-book-monitoring) and the publisher's matching "not emit a settled crossed book" (`mbpBook.crossed()` exists and is unused — `engine/mbp_book.go` says so at its head), the `Depth Bound` obligations of *Publisher Behavior* item 7 (`0` when the book is complete, and no `Quantity = 0` for a level that merely fell out of a declared depth window), the enum ranges on `LevelUpdate`'s `Side`/`Action` and `BookClear`'s `Clear Side`/`Scope`, price bounds against reference data, the *recovery* half of per-instrument reset handling, and snapshot round-robin coverage and monotonicity. Market-by-order has a rule for each of those last four; they are registered `mboOnly` because their emit paths read market-by-order messages, not because the market-by-price spec is silent. Widening one means giving it a market-by-price emit path, not editing its `Feeds` list — a rule listed for a feed whose findings never carry that feed produces the inverse of the starvation trap above. Tracked as [#54](https://github.com/malbeclabs/edge-feed-spec/issues/54) (crossed book), [#55](https://github.com/malbeclabs/edge-feed-spec/issues/55) (enums, `Depth Bound`), [#56](https://github.com/malbeclabs/edge-feed-spec/issues/56) (price bounds) and [#57](https://github.com/malbeclabs/edge-feed-spec/issues/57) (reset recovery, snapshot family).
+- **Market-by-price does not yet cover the whole spec.** What it does cover: frame, message-length and port-placement checks across the feed's message types through `tier1.go`; the three `MBP.DELTA.*` rules for per-instrument sequencing and absolute-apply semantics; `MBP.SNAP.GROUP_STRUCTURE`; `RESET.ANCHOR_SEQ_IS_CURRENT_FRAME`; `MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT`, the deep one; and, with `--expect-snapshot-cycle`, `MBP.SNAP.CYCLE_PERIOD`, which also reports each instrument of the published set that a window longer than the cycle never snapshotted. Beyond those, several requirements the spec states normatively have no rule behind them: [Crossed-Book Monitoring](../../market-by-price/spec.md#crossed-book-monitoring) and the publisher's matching "not emit a settled crossed book" (`mbpBook.crossed()` exists and is unused — `engine/mbp_book.go` says so at its head), the `Depth Bound` obligations of *Publisher Behavior* item 7 (`0` when the book is complete, and no `Quantity = 0` for a level that merely fell out of a declared depth window), the enum ranges on `LevelUpdate`'s `Side`/`Action` and `BookClear`'s `Clear Side`/`Scope`, price bounds against reference data, the *recovery* half of per-instrument reset handling, and snapshot round-robin coverage and monotonicity. Market-by-order has a rule for each of those last four; they are registered `mboOnly` because their emit paths read market-by-order messages, not because the market-by-price spec is silent. With `--expect-snapshot-cycle`, `MBP.SNAP.CYCLE_PERIOD` covers round-robin coverage too; without it, no market-by-price rule does. Widening one means giving it a market-by-price emit path, not editing its `Feeds` list — a rule listed for a feed whose findings never carry that feed produces the inverse of the starvation trap above. Tracked as [#54](https://github.com/malbeclabs/edge-feed-spec/issues/54) (crossed book), [#55](https://github.com/malbeclabs/edge-feed-spec/issues/55) (enums, `Depth Bound`), [#56](https://github.com/malbeclabs/edge-feed-spec/issues/56) (price bounds) and [#57](https://github.com/malbeclabs/edge-feed-spec/issues/57) (reset recovery, snapshot family).
 - **`testdata/` has no conformant market-by-price capture.** `conformant_{mbo,tob,midpoint}.pcap` pin the positive path for their feeds; market-by-price has only `nonconformant_mbp.pcap`, a pre-2.0 fixture that exits 1 by design. So the feed's clean-run behaviour is pinned by synthetic tests in `engine/` and not by a golden capture — [#58](https://github.com/malbeclabs/edge-feed-spec/issues/58).
 
 The [Order-Intent](../../order-intent/spec.md) and [Perp Stats](../../perp-stats/spec.md) feeds have **no checker at all**: `core.Feed` has four values, and neither spec is mentioned anywhere under `tools/`. `--feed` rejects anything else, so this is a visible absence rather than a silent one — [#59](https://github.com/malbeclabs/edge-feed-spec/issues/59) and [#60](https://github.com/malbeclabs/edge-feed-spec/issues/60).

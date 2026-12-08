@@ -47,8 +47,7 @@ func main() {
 	expectManifestCadence := fs.Duration("expect-manifest-cadence", 0, "expected manifest cadence (e.g. 1s); enables REFDATA.MANIFEST_CADENCE")
 	expectDefinitionCycle := fs.Duration("expect-definition-cycle", 0, "expected definition-cycle duration; enables REFDATA.DEFINITION_CYCLE_COVERAGE")
 	expectHeartbeat := fs.Duration("expect-heartbeat", 0, "expected heartbeat interval; enables HEARTBEAT.CADENCE")
-	// expect-snapshot-cycle: snap-cycle rule wired in Phase 3; accepted here for forward compatibility.
-	expectSnapshotCycle := fs.Duration("expect-snapshot-cycle", 0, "expected snapshot cycle duration (wired in Phase 3)")
+	expectSnapshotCycle := fs.Duration("expect-snapshot-cycle", 0, "expected snapshot cycle period, slack included; enables SNAP.CYCLE_PERIOD (mbo) and MBP.SNAP.CYCLE_PERIOD (mbp)")
 
 	// Output
 	jsonReport := fs.String("json-report", "", "write JSON findings report to this path")
