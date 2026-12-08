@@ -23,7 +23,13 @@ type Config struct {
 	ExpectManifestCadence time.Duration
 	ExpectDefinitionCycle time.Duration
 	ExpectHeartbeat       time.Duration
-	ExpectSnapshotCycle   time.Duration
+	// ExpectSnapshotCycle is the snapshot cycle period of every channel that
+	// ExpectSnapshotCycleByChannel does not name. See SnapshotCycle.
+	ExpectSnapshotCycle time.Duration
+	// ExpectSnapshotCycleByChannel gives a period to one channel. The
+	// market-by-price spec says the period MUST be tuned to each channel's level
+	// count, so channels of one run can differ.
+	ExpectSnapshotCycleByChannel map[uint8]time.Duration
 
 	// SourceRegistry authorises TOB source IDs. May be nil (all allowed).
 	SourceRegistry SourceRegistry
@@ -62,8 +68,26 @@ func (c Config) Configured(ruleID string) bool {
 	case "HEARTBEAT.CADENCE":
 		return c.ExpectHeartbeat > 0
 	case "SNAP.CYCLE_PERIOD", "MBP.SNAP.CYCLE_PERIOD":
-		return c.ExpectSnapshotCycle > 0
+		if c.ExpectSnapshotCycle > 0 {
+			return true
+		}
+		for _, d := range c.ExpectSnapshotCycleByChannel {
+			if d > 0 {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
+}
+
+// SnapshotCycle returns the snapshot cycle period of channel ch: its own value
+// from ExpectSnapshotCycleByChannel, else ExpectSnapshotCycle. 0 means the
+// snapshot cycle rules do not judge the channel.
+func (c Config) SnapshotCycle(ch uint8) time.Duration {
+	if d, ok := c.ExpectSnapshotCycleByChannel[ch]; ok {
+		return d
+	}
+	return c.ExpectSnapshotCycle
 }

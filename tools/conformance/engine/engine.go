@@ -124,11 +124,17 @@ type Engine struct {
 	// reader that counts the eras of one instance needs a count that does
 	// neither. Bounded by maxEraCounts; see noteEra.
 	eraCounts map[instanceKey]*eraCount
-	// snapCycleSet holds, per channel, the published set that the snapshot cycle
-	// rules read: each Instrument ID with the Send Timestamp at which it entered
-	// the set. A channel with no entry has no published set yet. See
-	// snapCycleManifest.
-	snapCycleSet map[uint8]map[uint32]uint64
+	// snapCycleSets holds the published set that the snapshot cycle rules read,
+	// for each refdata instance (source IP address, Channel ID), as the
+	// reference-data state keys it. snapCycleLatest names, per channel, the
+	// instance that froze a set last: an address that sends no refdata reads it.
+	// See snapCycleManifest and snapCycleSetFor.
+	snapCycleSets   map[refdataKey]*snapCycleSetState
+	snapCycleLatest map[uint8]refdataKey
+	// snapClocks holds, per publisher (source IP address, Channel ID), the Send
+	// Timestamp range of its datagrams on all ports in each era. It is the
+	// window of the snapshot cycle rules. See snapCycleTouch.
+	snapClocks map[refdataKey]*snapClock
 	// snapPass holds the observed pass time of each snapshot-port channel
 	// instance, for the rule report. See SnapshotPasses.
 	snapPass map[instanceKey]*passSampler
@@ -977,6 +983,9 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	// Channel-wide reset bookkeeping for MBP, driven by every accepted frame on any
 	// port rather than by the per-series era advance in Process.
 	e.mbpObserveEra(pt, port, f.Header.ChannelID)
+
+	// The snapshot cycle window is the publisher's datagrams on every port.
+	e.snapCycleTouch(pt, f.Header.ChannelID, f.Header.SendTS)
 
 	// FRAME.SEQ_RESET_GAP: backward seq motion without a reset-count change is
 	// a publisher violation. A plain forward gap is transport loss (not a violation).

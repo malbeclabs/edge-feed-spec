@@ -7,6 +7,7 @@ package engine
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,9 +105,12 @@ func (c *cycleTape) publish(ts float64, manifestSeq uint16, ids ...uint32) {
 	if !c.e.snapCycleOn() {
 		return
 	}
-	set := c.e.snapCycleSet[cycleCh]
+	_, set, ok := c.e.snapCycleSetFor(srcA, cycleCh)
+	if !ok {
+		c.t.Fatalf("fixture: no published set after the refdata at %vs", ts)
+	}
 	for _, id := range ids {
-		if _, ok := set[id]; !ok {
+		if _, ok := set.ids[id]; !ok {
 			c.t.Fatalf("fixture: instrument %d is not in the published set after the refdata at %vs", id, ts)
 		}
 	}
@@ -192,8 +196,9 @@ func TestSnapCycleCompliantRoundRobinPasses(t *testing.T) {
 }
 
 // A pass of 30 s against a 10 s cycle violates on every interval. The window
-// opens at 1 s, so instrument 3's first snapshot at 21 s is a 20 s head, and
-// instrument 1's last snapshot at 91 s leaves a 20 s tail to the end at 111 s.
+// opens with the refdata at 0 s, so the first snapshots of instruments 2 and 3,
+// at 11 s and 21 s, are heads of 11 s and 21 s. Instrument 1's last snapshot at
+// 91 s leaves a 20 s tail to the end at 111 s.
 func TestSnapCycleSlowPassViolates(t *testing.T) {
 	c := newCycleTape(t, core.FeedMBP, cycleTest)
 	c.publish(0, 1, 1, 2, 3)
@@ -204,8 +209,8 @@ func TestSnapCycleSlowPassViolates(t *testing.T) {
 		c.snapAt(base+21, 3, uint64(i))
 	}
 	got := countCycle(t, c.end())
-	if got.viol != 11 || got.pass != 0 {
-		t.Errorf("30 s pass on a 10 s cycle: %d violation(s), %d pass(es); want 11 (9 intervals, 1 head, 1 tail) and 0",
+	if got.viol != 12 || got.pass != 0 {
+		t.Errorf("30 s pass on a 10 s cycle: %d violation(s), %d pass(es); want 12 (9 intervals, 2 heads, 1 tail) and 0",
 			got.viol, got.pass)
 	}
 }
@@ -225,10 +230,9 @@ func TestSnapCyclePassLongerThanCaptureViolatesOnTheTail(t *testing.T) {
 	if got.pass != 0 {
 		t.Errorf("pass longer than the capture: %d pass(es), want 0", got.pass)
 	}
-	// The window is 1 s to 33 s. Heads (first snapshot after the window opened):
-	// 2 at 8 s, 3 at 16 s, 4 at 24 s, 5 at 32 s; three violate. Tails to 33 s: 1 at
-	// 32 s, 2 at 24 s, 3 at 16 s, 4 at 8 s; three violate. Instrument 6 was never
-	// snapshotted in 32 s of window.
+	// The window is 0 s (the refdata) to 33 s. Heads: 2 at 9 s, 3 at 17 s, 4 at
+	// 25 s, 5 at 33 s; three violate. Tails to 33 s: 1 at 32 s, 2 at 24 s, 3 at
+	// 16 s, 4 at 8 s; three violate. Instrument 6 was never snapshotted in 33 s.
 	want := map[uint32]int{1: 1, 2: 1, 3: 2, 4: 1, 5: 1, 6: 1}
 	viol := map[uint32]int{}
 	for _, f := range fs {
@@ -308,7 +312,9 @@ func TestSnapCycleEraChangeRestartsTheClock(t *testing.T) {
 }
 
 // An instrument that enters the published set mid-run starts its clock at its
-// entry, not at the start of the window.
+// entry, not at the start of the window. Its limit is two cycles: the publisher
+// "ensures the next snapshot cycle includes the new set" (Session Lifecycle, item
+// 6), so a compliant publisher can finish the current cycle first.
 func TestSnapCycleMidRunAdmission(t *testing.T) {
 	run := func(t *testing.T, firstSnap float64) cycleCounts {
 		c := newCycleTape(t, core.FeedMBP, cycleTest)
@@ -329,9 +335,14 @@ func TestSnapCycleMidRunAdmission(t *testing.T) {
 			t.Errorf("first snapshot 7 s after entry: %d violation(s), want 0", got.viol)
 		}
 	})
+	t.Run("snapshotted in the next cycle", func(t *testing.T) {
+		if got := run(t, 35); got.viol != 0 {
+			t.Errorf("first snapshot 15 s after entry, inside two cycles: %d violation(s), want 0", got.viol)
+		}
+	})
 	t.Run("first snapshot late", func(t *testing.T) {
-		if got := run(t, 35); got.viol != 1 {
-			t.Errorf("first snapshot 15 s after entry: %d violation(s), want 1", got.viol)
+		if got := run(t, 45); got.viol != 1 {
+			t.Errorf("first snapshot 25 s after entry, past two cycles: %d violation(s), want 1", got.viol)
 		}
 	})
 	t.Run("never snapshotted", func(t *testing.T) {
@@ -486,6 +497,201 @@ func TestSnapCycleMarketByOrder(t *testing.T) {
 		if f.RuleID != "SNAP.CYCLE_PERIOD" || f.Severity != core.Must || f.SourceAddr != srcA {
 			t.Errorf("mbo finding: rule %s severity %v address %v, want SNAP.CYCLE_PERIOD must %v",
 				f.RuleID, f.Severity, f.SourceAddr, srcA)
+		}
+	}
+}
+
+// The snapshot port sends one pass at 0-2 s and then stops. The publisher's
+// refdata keeps running to 900 s. The window is the publisher's, so each tail is
+// about 900 s.
+func TestSnapCycleStalledSnapshotPortViolates(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1, 2, 3)
+	c.snapAt(0, 1, 1)
+	c.snapAt(1, 2, 1)
+	c.snapAt(2, 3, 1)
+	for ts := 10.0; ts <= 900; ts += 10 {
+		c.publish(ts, 1, 1, 2, 3)
+	}
+	got := countCycle(t, c.end())
+	if got.viol != 3 || got.pass != 0 || len(got.unver) != 0 {
+		t.Errorf("stalled snapshot port: %d violation(s), %d pass(es), unverifiable %v; want 3 tails, 0, none",
+			got.viol, got.pass, got.unver)
+	}
+}
+
+// Compliant to 300 s, then the snapshot port stops while the refdata runs to
+// 900 s. The passes before the stop stay; each tail after it violates.
+func TestSnapCycleSnapshotPortStopsMidRun(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1, 2, 3)
+	for i := 0; i < 33; i++ {
+		b := float64(i) * 9
+		c.snapAt(b+1, 1, uint64(i))
+		c.snapAt(b+4, 2, uint64(i))
+		c.snapAt(b+7, 3, uint64(i))
+	}
+	for ts := 300.0; ts <= 900; ts += 10 {
+		c.publish(ts, 1, 1, 2, 3)
+	}
+	got := countCycle(t, c.end())
+	if got.viol != 3 || got.pass != 96 {
+		t.Errorf("snapshot port silent for 600 s: %d violation(s), %d pass(es); want 3 tails and 96", got.viol, got.pass)
+	}
+}
+
+// Instrument 2 is not snapshotted from 5 s until it leaves the published set at
+// 80 s. Its tail is judged to the set change: 75 s on a 10 s cycle.
+func TestSnapCycleRemovedInstrumentIsJudgedToTheChange(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1, 2)
+	c.snapAt(5, 2, 1)
+	for ts := 1.0; ts < 100; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+		if ts == 76 {
+			c.publish(80, 2, 1)
+		}
+	}
+	var viol []core.Finding
+	for _, f := range c.end() {
+		if f.InstrumentID == 2 {
+			if f.Status != core.Violation {
+				t.Errorf("instrument 2: %v %s, want only a violation", f.Status, f.Detail)
+				continue
+			}
+			viol = append(viol, f)
+		}
+	}
+	if len(viol) != 1 {
+		t.Fatalf("instrument 2: %d violation(s), want 1 for the 75 s before it left the set", len(viol))
+	}
+	if !strings.Contains(viol[0].Detail, "1m15s") || !strings.Contains(viol[0].Detail, "left the published set") {
+		t.Errorf("instrument 2: detail %q, want the 75 s tail to the set change", viol[0].Detail)
+	}
+}
+
+// An instrument that leaves the set within a cycle of its last snapshot owes
+// nothing more, and gets no violation.
+func TestSnapCycleRemovedInstrumentWithinTheCycle(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1, 2)
+	for ts := 1.0; ts < 100; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+		if ts < 40 {
+			c.snapAt(ts+1, 2, uint64(ts))
+		}
+		if ts == 41 {
+			c.publish(42, 2, 1)
+		}
+	}
+	got := countCycle(t, c.end())
+	if got.viol != 0 {
+		t.Errorf("removal 6 s after the last snapshot: %d violation(s), want 0", got.viol)
+	}
+}
+
+// Each channel gets its own period. A 30 s pass passes on channel 1, which is
+// given 60 s, and violates on channel 2, which takes the 10 s default.
+func TestSnapCyclePeriodPerChannel(t *testing.T) {
+	ac := &allCapture{}
+	e := New(Config{Feed: core.FeedMBP, ReorderWindow: 1, SourceRegistry: stubRegistry{},
+		ExpectSnapshotCycle:          cycleTest,
+		ExpectSnapshotCycleByChannel: map[uint8]time.Duration{1: 60 * time.Second}}, ac)
+	seq := map[uint8]uint64{}
+	for i := 0; i < 4; i++ {
+		ts := uint64(i) * 30 * uint64(time.Second)
+		for _, ch := range []uint8{1, 2} {
+			raw := wb.Frame(wire.MagicMBP).Channel(ch).ResetCount(1).SendTS(ts).Seq(seq[ch]).
+				MsgFlags(wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(7, uint64(i), 0, uint32(i+1), 0, 0)).
+				MsgFlags(wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(7, uint64(i), uint32(i+1))).Bytes()
+			seq[ch]++
+			f, sf := wire.Decode(raw, wire.MagicMBP)
+			e.Process(srcA, f, core.PortSnapshot, sf)
+			e.Flush()
+		}
+	}
+	e.EndRun()
+	viol := map[uint8]int{}
+	pass := map[uint8]int{}
+	for _, f := range ac.findings {
+		if f.RuleID != "MBP.SNAP.CYCLE_PERIOD" {
+			continue
+		}
+		switch f.Status {
+		case core.Violation:
+			viol[f.ChannelID]++
+		case core.Pass:
+			pass[f.ChannelID]++
+		}
+	}
+	if viol[1] != 0 || pass[1] != 3 {
+		t.Errorf("channel 1 (60 s): %d violation(s), %d pass(es); want 0 and 3", viol[1], pass[1])
+	}
+	if viol[2] != 3 || pass[2] != 0 {
+		t.Errorf("channel 2 (10 s default): %d violation(s), %d pass(es); want 3 and 0", viol[2], pass[2])
+	}
+}
+
+// A channel that the flag gives no period, with no default, is not judged.
+func TestSnapCycleChannelWithoutAPeriodIsNotJudged(t *testing.T) {
+	cfg := Config{Feed: core.FeedMBP, ExpectSnapshotCycleByChannel: map[uint8]time.Duration{2: cycleTest}}
+	if !cfg.Configured("MBP.SNAP.CYCLE_PERIOD") {
+		t.Fatal("a period for one channel must configure the rule")
+	}
+	if got := cfg.SnapshotCycle(1); got != 0 {
+		t.Errorf("channel 1: period %v, want 0 (not judged)", got)
+	}
+	c := newCycleTape(t, core.FeedMBP, 0)
+	c.e.cfg = cfg
+	c.e.cfg.ReorderWindow = 1
+	c.snapAt(0, 1, 1)
+	c.snapAt(30, 1, 2)
+	if fs := c.end(); len(fs) != 0 {
+		t.Errorf("channel 1 with no period: %d finding(s), want 0", len(fs))
+	}
+}
+
+// Two publishers on one channel each freeze their own set. The set of one does
+// not replace the set the other's snapshot port is judged against.
+func TestSnapCycleSetIsKeyedByPublisher(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1, 2)
+	// srcB publishes a set without instrument 2, after srcA froze its own.
+	c.sendFrom(srcB, core.PortRefData, func(seq uint64) []byte {
+		return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(1)).Seq(seq).
+			Msg(wire.TypeManifest, 24, manifestBody(1, 1, 1)).Bytes()
+	})
+	c.sendFrom(srcB, core.PortRefData, func(seq uint64) []byte {
+		return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(1)).Seq(seq).
+			Msg(wire.TypeInstrumentDef, 130, instrDefTOBBody(1, 1)).Bytes()
+	})
+	if _, set, ok := c.e.snapCycleSetFor(srcB, cycleCh); !ok || len(set.ids) != 1 {
+		t.Fatalf("fixture: srcB has no one-instrument set")
+	}
+	// srcA snapshots only instrument 1, for 40 s: instrument 2 is in srcA's set.
+	for ts := 2.0; ts <= 40; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+	}
+	var viol2 int
+	for _, f := range c.end() {
+		if f.InstrumentID == 2 && f.Status == core.Violation && f.SourceAddr == srcA {
+			viol2++
+		}
+	}
+	if viol2 != 1 {
+		t.Errorf("srcA's instrument 2, never snapshotted: %d violation(s), want 1", viol2)
+	}
+}
+
+// A violation says what to do next.
+func TestSnapCycleViolationNamesTheNextStep(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1)
+	c.snapAt(0, 1, 1)
+	c.snapAt(30, 1, 2)
+	for _, f := range c.end() {
+		if f.Status == core.Violation && !strings.Contains(f.Detail, "raise the snapshot rate of channel 1") {
+			t.Errorf("violation detail %q does not name the next step", f.Detail)
 		}
 	}
 }

@@ -552,6 +552,10 @@ func (rs *refdataState) onManifestSummary(k refdataKey, valid uint8, seq uint16,
 		// Do not seed subscriber state from an incoherent summary.
 		return
 	}
+	// The snapshot cycle rules date a set change from its first summary.
+	if valid == 1 {
+		rs.e.snapCycleSummary(k, seq, sendTS)
+	}
 
 	// REFDATA.VALID_FLAG_WHILE_SERVING: after an established non-empty set, Valid
 	// must remain 1 — unless the publisher is ending the session, which the spec
@@ -1028,7 +1032,7 @@ func (rs *refdataState) onInstrumentDef(k refdataKey, instrID uint32, manifestSe
 		rs.notifyMBO(k, s.setSnapshot)
 		// The snapshot cycle rules read the same set, and the moment each
 		// instrument entered it.
-		rs.e.snapCycleManifest(k.ch, s.setSnapshot, sendTS)
+		rs.e.snapCycleManifest(k, s.setSnapshot, s.setSnapshotSeq, sendTS)
 	}
 
 	// Task 15: track def retransmissions for DEFINITION_CYCLE_COVERAGE and
