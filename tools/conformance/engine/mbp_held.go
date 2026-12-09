@@ -45,8 +45,11 @@ type mbpHeldMismatch struct {
 	// loss is the instrument's baseLoss when the engine held the mismatch. A
 	// market-data loss after it, up to the anchor, makes the mismatch
 	// unverifiable, reason loss (#154).
-	loss   mbpLossMark
-	detail string
+	loss mbpLossMark
+	// captureEpoch is the instrument's baseCaptureEpoch when the engine held the
+	// mismatch. It names the owner of a loss after it (mbpBaseLossReason).
+	captureEpoch uint64
+	detail       string
 }
 
 // maxMBPHeld bounds the mismatches that wait. Past it, the oldest one is decided
@@ -59,7 +62,7 @@ const maxMBPHeld = 1024
 func (e *Engine) holdMBPMismatch(in *mbpInstr, ch uint8, instrID uint32, anchor, seq uint64, detail string) bool {
 	h := mbpHeldMismatch{
 		ch: ch, instrID: instrID, anchor: anchor, snapSeq: seq,
-		snapSrc: e.curSrc, deltaSrc: e.curSrc, loss: in.baseLoss, detail: detail,
+		snapSrc: e.curSrc, deltaSrc: e.curSrc, loss: in.baseLoss, captureEpoch: in.baseCaptureEpoch, detail: detail,
 	}
 	if in.deltaSrc.IsValid() {
 		h.deltaSrc = in.deltaSrc
@@ -130,7 +133,7 @@ func (e *Engine) drainMBPHeld(ch uint8) {
 		switch e.mbpHeldState(&h) {
 		case mbpHeldReached:
 			if h.loss.behind(e.mbpLossNow(ch)) {
-				e.decideMBPHeld(h, core.Unverifiable, core.ReasonLoss,
+				e.decideMBPHeld(h, core.Unverifiable, mbpBaseLossReason(h.captureEpoch, e.curCaptureEpoch),
 					fmt.Sprintf("the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder; %s", h.detail))
 				continue
 			}
@@ -190,6 +193,8 @@ func (e *Engine) decideMBPHeld(h mbpHeldMismatch, st core.Status, reason, detail
 	e.curSrc = h.snapSrc
 	defer func() { e.curSrc = src }()
 	e.withoutEvidence(func() {
-		e.Emit("MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", st, core.PortSnapshot, h.snapSeq, h.ch, h.instrID, detail, reason)
+		// The reason is final: the datagram in front of the engine did not decide
+		// it, so its captureDirty flag must not rename it.
+		e.emitOwnReason("MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", st, core.PortSnapshot, h.snapSeq, h.ch, h.instrID, detail, reason)
 	})
 }

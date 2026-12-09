@@ -27,7 +27,8 @@ func mbpFrame(port core.Port, seq uint64, ch, reset uint8, typ, length uint8, fl
 // runMBPSteps feeds a step list through one engine and returns it with every
 // finding. Flushes at each port change for the reason `mbpTape.violated`
 // documents, and calls EndRun so end-of-observation checks run as `run.go` has
-// them run.
+// them run. A step with no datagram (mbpCaptureDrop) is the recorder admitting one
+// lost datagram at that point of arrival.
 func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	t.Helper()
 	ac := &allCapture{}
@@ -35,6 +36,10 @@ func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	var last core.Port
 	first := true
 	for _, s := range steps {
+		if s.raw == nil {
+			e.ObserveCaptureLoss(1)
+			continue
+		}
 		if !first && s.port != last {
 			e.Flush()
 		}
@@ -47,6 +52,9 @@ func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	e.EndRun()
 	return e, ac.findings
 }
+
+// mbpCaptureDrop is a runMBPSteps step: the recorder admits one lost datagram.
+var mbpCaptureDrop = mbpStep{}
 
 // countByStatus tallies one rule's findings by status.
 func countByStatus(t *testing.T, fs []core.Finding, rule string) (viol, unver int) {
@@ -883,7 +891,18 @@ func TestMBPHeldMismatchIsAViolationAtTheAnchor(t *testing.T) {
 // seen (the mismatch is held) or after it.
 func TestMBPLostResetMismatchIsLoss(t *testing.T) {
 	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
-	for _, held := range []bool{true, false} {
+	for _, c := range []struct {
+		held, admitted, earlierDrop bool
+	}{
+		{held: true}, {held: false},
+		{held: true, admitted: true}, {held: false, admitted: true},
+		{held: true, earlierDrop: true}, {held: false, earlierDrop: true},
+	} {
+		held := c.held
+		base := uint64(0)
+		if c.earlierDrop {
+			base = 1
+		}
 		snap := uint64(0)
 		group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
 			out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
@@ -907,8 +926,20 @@ func TestMBPLostResetMismatchIsLoss(t *testing.T) {
 		steps = append(steps, group(1, 1, 1, bid(100, 5))...)
 		steps = append(steps, delta(2, 1, 2, 101, 5))
 		steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...)
-		other := delta(4, 2, 1, 50, 1)
-		recovery := group(3, 3, 2, bid(200, 7))
+		if c.earlierDrop {
+			// A drop the recorder admitted before the baseline below. It owns
+			// no loss after that baseline.
+			steps = append(steps, mbpCaptureDrop, delta(3, 1, 3, 102, 5))
+			steps = append(steps, group(3, 3, 3, bid(100, 5), bid(101, 5), bid(102, 5))...)
+		}
+		if c.admitted {
+			// The recorder admits that it did not write mktdata 3, the reset.
+			// The recovery group has more than one datagram, and the first of
+			// them spends the snapshot port's capture-loss flag.
+			steps = append(steps, mbpCaptureDrop)
+		}
+		other := delta(4+base, 2, 1, 50, 1)
+		recovery := group(3+base, 3+uint32(base), 2+uint32(base), bid(200, 7), bid(201, 3))
 		if held {
 			steps = append(steps, recovery...)
 			steps = append(steps, other)
@@ -918,8 +949,13 @@ func TestMBPLostResetMismatchIsLoss(t *testing.T) {
 		}
 		_, fs := runMBPSteps(t, steps)
 		viol, _ := countByStatus(t, fs, oracle)
-		if loss := countByReason(fs, oracle, core.ReasonLoss); viol != 0 || loss != 1 {
-			t.Errorf("held=%v: lost reset, conformant recovery group: %d violation(s) and %d loss, want 0 and 1", held, viol, loss)
+		want, other2 := core.ReasonLoss, core.ReasonCaptureLoss
+		if c.admitted {
+			want, other2 = other2, want
+		}
+		if got, wrong := countByReason(fs, oracle, want), countByReason(fs, oracle, other2); viol != 0 || got != 1 || wrong != 0 {
+			t.Errorf("held=%v admitted=%v earlier drop=%v: lost reset, conformant recovery group: %d violation(s), %d %s and %d %s, want 0, 1 and 0",
+				held, c.admitted, c.earlierDrop, viol, got, want, wrong, other2)
 		}
 	}
 }

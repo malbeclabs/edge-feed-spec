@@ -109,8 +109,12 @@ type mbpInstr struct {
 	// InstrumentReset of this instrument, which the Per-Instrument Seq does not
 	// show, so a mismatch after such a loss is not the publisher's (#154).
 	baseLoss mbpLossMark
-	journal  []mbpJournalEntry
-	overflow bool
+	// baseCaptureEpoch is the capture-loss epoch of the datagram that completed
+	// base. A later epoch says that the recorder admitted a drop since, so a loss
+	// after the baseline is the recorder's (capture_loss), not the network's.
+	baseCaptureEpoch uint64
+	journal          []mbpJournalEntry
+	overflow         bool
 	// droppedMax is the highest Per-Instrument Seq the bound discarded. A dropped
 	// delta never comes back, so overflow clears only once a baseline subsumes it.
 	droppedMax uint32
@@ -829,6 +833,16 @@ func (m *mbpLossMark) spend(now mbpLossMark) {
 	m.dropped = max(m.dropped, now.dropped)
 }
 
+// mbpBaseLossReason names the owner of a market-data loss after a baseline: the
+// recorder (capture_loss) when it admitted a drop between the baseline's capture
+// epoch base and now, otherwise the network (loss).
+func mbpBaseLossReason(base, now uint64) string {
+	if now != base {
+		return core.ReasonCaptureLoss
+	}
+	return core.ReasonLoss
+}
+
 // mbpReason renders the bounded metric reason that pairs with the status above.
 func mbpReason(st core.Status) string {
 	if st == core.Unverifiable {
@@ -1151,9 +1165,13 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			// group then differs from the ladder the engine still holds. Any
 			// market-data loss on the channel since the baseline can be that
 			// reset (#154). A match needs no such check.
-			e.unverified(oracle, core.ReasonLoss, core.PortSnapshot, seq, ch, open.key.instrID,
+			//
+			// The reason is final. emit renames loss from the captureDirty flag,
+			// which the next datagram spends, so a drop that the recorder admitted
+			// before this group would read as the network's.
+			e.emitOwnReason(oracle, core.Unverifiable, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder",
-					open.lastK, len(d)))
+					open.lastK, len(d)), mbpBaseLossReason(in.baseCaptureEpoch, e.curCaptureEpoch))
 		case len(d) > 0:
 			// The verdict waits for the delta port to reach the Anchor Seq: see
 			// mbpHeldMismatch.
@@ -1186,6 +1204,7 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	in.baseK = open.lastK
 	in.baseSet = true
 	in.baseLoss = e.mbpLossNow(ch)
+	in.baseCaptureEpoch = e.curCaptureEpoch
 	in.baseSrc = e.curSrc
 	if fromNewAddress {
 		in.replacedSrc, in.replacedDeltaSrc = oldBaseSrc, in.deltaSrc
