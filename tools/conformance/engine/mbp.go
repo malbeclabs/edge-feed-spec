@@ -562,7 +562,15 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m), f.Header.SendTS)
 			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
 			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
-			if open := e.mbp.open[ch]; open != nil && open.key == k {
+			//
+			// A group with an Anchor Seq at or after New Anchor Seq is not that group.
+			// It is the recovery snapshot that the reset requires. The publisher sends
+			// it after the reset, but the two travel on different ports, so the engine
+			// can classify its SnapshotBegin first. Step 3 accepts this snapshot.
+			// Discarding it makes its levels and its End orphans, which are not a
+			// publisher defect.
+			if open := e.mbp.open[ch]; open != nil && open.key == k &&
+				open.anchor < instrResetNewAnchorSeq(m) {
 				delete(e.mbp.open, ch)
 			}
 		}
