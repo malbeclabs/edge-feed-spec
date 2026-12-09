@@ -24,7 +24,9 @@ import (
 //   - an InstrumentReset of the instrument with New Anchor Seq at or below the
 //     anchor: the reset discards the compared ladder, so the result is
 //     unverifiable, reason transition;
-//   - the mktdata series reaches the anchor with no such reset: a violation;
+//   - the mktdata series reaches the anchor with no such reset: a violation, or
+//     unverifiable, reason loss, when the channel lost a market-data datagram
+//     after the baseline, which can be a lost reset (#154);
 //   - the mktdata series enters a later era, the channel enters a new era, or the
 //     run ends: unverifiable, reason pending.
 //
@@ -40,6 +42,10 @@ type mbpHeldMismatch struct {
 	// of snapSrc. order is nil when that tracker is not known.
 	order  *eraOrder
 	eraPos uint64
+	// loss is the instrument's baseLoss when the engine held the mismatch. A
+	// market-data loss after it, up to the anchor, makes the mismatch
+	// unverifiable, reason loss (#154).
+	loss   mbpLossMark
 	detail string
 }
 
@@ -53,7 +59,7 @@ const maxMBPHeld = 1024
 func (e *Engine) holdMBPMismatch(in *mbpInstr, ch uint8, instrID uint32, anchor, seq uint64, detail string) bool {
 	h := mbpHeldMismatch{
 		ch: ch, instrID: instrID, anchor: anchor, snapSeq: seq,
-		snapSrc: e.curSrc, deltaSrc: e.curSrc, detail: detail,
+		snapSrc: e.curSrc, deltaSrc: e.curSrc, loss: in.baseLoss, detail: detail,
 	}
 	if in.deltaSrc.IsValid() {
 		h.deltaSrc = in.deltaSrc
@@ -123,6 +129,11 @@ func (e *Engine) drainMBPHeld(ch uint8) {
 		}
 		switch e.mbpHeldState(&h) {
 		case mbpHeldReached:
+			if h.loss.behind(e.mbpLossNow(ch)) {
+				e.decideMBPHeld(h, core.Unverifiable, core.ReasonLoss,
+					fmt.Sprintf("the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder; %s", h.detail))
+				continue
+			}
 			e.decideMBPHeld(h, core.Violation, "", h.detail)
 		case mbpHeldEraPassed:
 			e.decideMBPHeld(h, core.Unverifiable, core.ReasonPending,

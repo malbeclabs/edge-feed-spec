@@ -101,9 +101,14 @@ type mbpInstr struct {
 	// base is the last adopted snapshot's ladder, as of baseK; journal holds every
 	// delta applied since, in arrival order. Together they reconstruct the
 	// consumer's state at any seq in the window.
-	base     map[mbpLevelKey]uint64
-	baseK    uint32
-	baseSet  bool
+	base    map[mbpLevelKey]uint64
+	baseK   uint32
+	baseSet bool
+	// baseLoss holds the channel's market-data loss counters when the engine
+	// adopted base. A market-data datagram lost after it can carry an
+	// InstrumentReset of this instrument, which the Per-Instrument Seq does not
+	// show, so a mismatch after such a loss is not the publisher's (#154).
+	baseLoss mbpLossMark
 	journal  []mbpJournalEntry
 	overflow bool
 	// droppedMax is the highest Per-Instrument Seq the bound discarded. A dropped
@@ -1139,6 +1144,16 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			e.unverified(oracle, core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
+		case len(d) > 0 && in.baseLoss.behind(e.mbpLossNow(ch)):
+			// **A lost market-data datagram can carry an InstrumentReset.** The
+			// reset discards the ladder and does not move the Per-Instrument Seq,
+			// so its loss leaves no gap in the instrument's series. The recovery
+			// group then differs from the ladder the engine still holds. Any
+			// market-data loss on the channel since the baseline can be that
+			// reset (#154). A match needs no such check.
+			e.unverified(oracle, core.ReasonLoss, core.PortSnapshot, seq, ch, open.key.instrID,
+				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder",
+					open.lastK, len(d)))
 		case len(d) > 0:
 			// The verdict waits for the delta port to reach the Anchor Seq: see
 			// mbpHeldMismatch.
@@ -1170,6 +1185,7 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	in.base = open.levels
 	in.baseK = open.lastK
 	in.baseSet = true
+	in.baseLoss = e.mbpLossNow(ch)
 	in.baseSrc = e.curSrc
 	if fromNewAddress {
 		in.replacedSrc, in.replacedDeltaSrc = oldBaseSrc, in.deltaSrc
