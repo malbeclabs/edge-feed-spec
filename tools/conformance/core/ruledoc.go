@@ -73,7 +73,7 @@ var ruleDocs = map[string]RuleDoc{
 	// --- Frame & message structure ---
 	"FRAME.MAGIC_MISMATCH": {"Frame magic matches the feed (MBO 0x4444, TOB 0x445A, Midpoint 0x4D44, MBP 0x4442)."},
 	// This validator decodes more than one MAJOR version per feed (see
-	// VERSIONING.md, "One documented exception"); keep the set named here in
+	// VERSIONING.md, "First exception"); keep the set named here in
 	// sync with wire.SupportedSchemas so the two cannot drift apart.
 	"FRAME.SCHEMA_VERSION":                         {"Schema Version is one this validator decodes for the feed: 1 and 3, except midpoint, which accepts only 1; any other value is flagged."},
 	"FRAME.SCHEMA_VERSION_SUPERSEDED":              {"Schema Version is one this validator decodes but not the feed spec's current MAJOR; the publisher is readable and behind."},
