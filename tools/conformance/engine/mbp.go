@@ -1135,6 +1135,20 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			e.unverified(oracle, core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
+		case len(d) > 0 && !e.mbpMktdataReached(in, ch, open.anchor):
+			// **A mismatch counts only when the delta port is at the Anchor Seq.**
+			// The snapshot is the state after every mktdata datagram with a
+			// Sequence Number at or below its Anchor Seq (spec, Snapshot Anchor
+			// Seq). An InstrumentReset is one of those datagrams. The publisher
+			// sends the reset first and the recovery group after it, but the two
+			// travel on different ports, so this engine can complete the group
+			// before it classifies the reset. The ladder here is then the one that
+			// the reset discards. A reset does not move Per-Instrument Seq, so the
+			// check on Last Instrument Seq above cannot see it (#152). A match
+			// needs no such wait: it shows that the deltas reconstruct the ladder.
+			e.unverified(oracle, core.ReasonPending, core.PortSnapshot, seq, ch, open.key.instrID,
+				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the delta port is not yet at the group's Anchor Seq %d, and an InstrumentReset at or before it can discard the ladder",
+					open.lastK, len(d), open.anchor))
 		case len(d) > 0:
 			e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
@@ -1235,4 +1249,16 @@ func describeMBPDiff(d []mbpLevelDiff) string {
 			x.key.side, x.key.price, x.fromBook, x.fromSnap)
 	}
 	return out
+}
+
+// mbpMktdataReached reports whether the engine has classified the mktdata series
+// of the instrument's delta address on channel ch through anchor. Without a delta
+// address it uses the address in front of the engine.
+func (e *Engine) mbpMktdataReached(in *mbpInstr, ch uint8, anchor uint64) bool {
+	src := e.curSrc
+	if in.deltaSrc.IsValid() {
+		src = in.deltaSrc
+	}
+	mk, ok := e.ports[instanceKey{src: src, port: core.PortMktData, ch: ch}]
+	return ok && mk.lastSeq != nil && *mk.lastSeq >= anchor
 }

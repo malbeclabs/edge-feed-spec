@@ -732,6 +732,66 @@ func TestMBPRecoverySnapshotBeforeItsResetIsKept(t *testing.T) {
 	}
 }
 
+// A recovery group that the engine completes before it classifies its
+// InstrumentReset is not diffed against the ladder that the reset discards
+// (#152). The publisher sends the reset at mktdata 3 and then the recovery group
+// with Anchor Seq 3. The group's ladder is not the pre-reset ladder, and it is
+// conformant: the reset exists because the two differ. The group is complete when
+// the delta port is still at 2, so the diff is unverifiable/pending, not a
+// violation. After the reset the instrument starts again, and a later group
+// compares again.
+func TestMBPRecoveryGroupBeforeItsResetIsNotDiffed(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	snap := uint64(0)
+	group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		snap++
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+			snap++
+		}
+		out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+		snap++
+		return out
+	}
+	delta := func(mkSeq uint64, perSeq uint32, price, qty int64) mbpStep {
+		return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(1, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+	}
+	var steps []mbpStep
+	steps = append(steps, delta(1, 1, 100, 5))
+	steps = append(steps, group(1, 1, 1, bid(100, 5))...) // baseline
+	steps = append(steps, delta(2, 2, 101, 5))
+	steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...) // compares: pass
+	// The recovery group, complete before the engine classifies mktdata 3.
+	steps = append(steps, group(3, 3, 2, bid(200, 7))...)
+	steps = append(steps, mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 3)))
+	// After the reset: a group becomes the baseline, a delta, and a group that
+	// compares.
+	steps = append(steps, group(3, 4, 2, bid(200, 7))...)
+	steps = append(steps, delta(4, 3, 201, 1))
+	steps = append(steps, group(4, 5, 3, bid(200, 7), bid(201, 1))...)
+
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, oracle); viol != 0 {
+		t.Errorf("recovery group completed before its reset: %d violation(s), want 0", viol)
+	}
+	if got := countByReason(fs, oracle, core.ReasonPending); got != 1 {
+		t.Errorf("recovery group completed before its reset: %d pending, want 1", got)
+	}
+	pass := 0
+	for _, f := range fs {
+		if f.RuleID == oracle && f.Status == core.Pass {
+			pass++
+		}
+	}
+	if pass != 2 {
+		t.Errorf("%d pass(es), want 2 (one before the reset and one after it)", pass)
+	}
+}
+
 // An orphan level names no instrument. Reporting 0 read as "instrument 0" and
 // misattributed a real capture's burst to SOL during phoenix#163's diagnosis (#53).
 // An orphan `SnapshotEnd` beside it *does* carry the field, so the flag has to

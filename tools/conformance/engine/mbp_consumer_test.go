@@ -66,7 +66,10 @@ type mbpTape struct {
 	seq   map[core.Port]uint64
 }
 
-func newTape() *mbpTape { return &mbpTape{seq: map[core.Port]uint64{}} }
+// newTape starts the mktdata series at 1, so the Sequence Number of the k-th
+// mktdata datagram is k. A group's Anchor Seq is the mktdata Sequence Number at its
+// capture, so a group after k datagrams has Anchor Seq k.
+func newTape() *mbpTape { return &mbpTape{seq: map[core.Port]uint64{core.PortMktData: 1}} }
 
 func (tp *mbpTape) add(port core.Port, typ uint8, length uint8, flags uint16, body func(*wb.Body)) *mbpTape {
 	raw := wb.Frame(wire.MagicMBP).Seq(tp.seq[port]).MsgFlags(typ, length, flags, body).Bytes()

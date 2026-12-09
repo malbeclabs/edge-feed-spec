@@ -57,7 +57,12 @@ func (s *mbpSession) deltas(first uint32, n int) []mbpAddrStep {
 // lastK. mutate changes the quantity of its first level, which is a real publisher
 // mismatch.
 func (s *mbpSession) group(lastK, snapID uint32, mutate bool) []mbpAddrStep {
-	anchor := uint64(lastK)
+	// Anchor Seq is the mktdata Sequence Number at the capture: the session's last
+	// mktdata datagram, or 0 before the first.
+	anchor := uint64(0)
+	if n := s.frameSeq[core.PortMktData]; n > 0 {
+		anchor = n - 1
+	}
 	out := []mbpAddrStep{s.frame(core.PortSnapshot, wire.TypeSnapshotBegin, 40, 1,
 		mbpSnapBegin(1, anchor, uint32(len(s.levels)), snapID, lastK, 0))}
 	for j, l := range s.levels {
