@@ -676,18 +676,13 @@ func TestMBPCaptureHeadOrphansAreUnverifiable(t *testing.T) {
 // **A blanket forgive of orphans fails here**, while looking like success on both
 // preserved captures.
 func TestMBPPostResetGroupTailStaysAViolation(t *testing.T) {
-	reset := func(instrID uint32) func(*wb.Body) {
-		return func(b *wb.Body) {
-			b.U32(instrID).U16(1).Pad(2)
-			b.U64(0) // New Anchor Seq, matching the frame's own sequence
-			b.U64(0)
-		}
-	}
 	tail := func(resetInstr uint32) []mbpStep {
 		return []mbpStep{
+			// The group captures the book at mktdata 10. The reset comes after it, at
+			// mktdata 11, so it makes the group stale.
 			mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 10, 3, 7, 0, 0)),
 			mbpFrame(core.PortSnapshot, 1, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1000, 5, mbpClearSideBid)),
-			mbpFrame(core.PortMktData, 0, 0, 0, wire.TypeInstrReset, 28, 0, reset(resetInstr)),
+			mbpFrame(core.PortMktData, 11, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(resetInstr, 11)),
 			mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1001, 5, mbpClearSideBid)),
 			mbpFrame(core.PortSnapshot, 3, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1002, 5, mbpClearSideBid)),
 			mbpFrame(core.PortSnapshot, 4, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 10, 7)),
@@ -703,6 +698,37 @@ func TestMBPPostResetGroupTailStaysAViolation(t *testing.T) {
 	_, other := runMBPSteps(t, tail(2))
 	if viol, unver := countByStatus(t, other, "MBP.SNAP.GROUP_STRUCTURE"); viol != 0 || unver != 0 {
 		t.Errorf("another instrument's reset: got %d Violation / %d Unverifiable, want 0 / 0", viol, unver)
+	}
+}
+
+// mbpInstrReset is the body of an InstrumentReset of instrID with New Anchor Seq
+// newAnchor.
+func mbpInstrReset(instrID uint32, newAnchor uint64) func(*wb.Body) {
+	return func(b *wb.Body) {
+		b.U32(instrID).U16(1).Pad(2)
+		b.U64(newAnchor)
+		b.U64(0) // Timestamp
+	}
+}
+
+// The recovery snapshot that an InstrumentReset requires is not the group that
+// the reset discards. The publisher sends the reset first and the recovery group
+// after it, with Anchor Seq equal to New Anchor Seq. The two travel on different
+// ports, so the engine can classify the SnapshotBegin before the reset. A
+// captured publisher did this: the engine discarded the recovery group and
+// reported each of its levels and its End as an orphan.
+func TestMBPRecoverySnapshotBeforeItsResetIsKept(t *testing.T) {
+	steps := []mbpStep{
+		mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 11, 2, 7, 0, 0)),
+		mbpFrame(core.PortMktData, 11, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 11)),
+		mbpFrame(core.PortSnapshot, 1, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1000, 5, mbpClearSideBid)),
+		mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1001, 5, mbpClearSideAsk)),
+		mbpFrame(core.PortSnapshot, 3, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 11, 7)),
+	}
+	_, fs := runMBPSteps(t, steps)
+	if viol, unver := countByStatus(t, fs, "MBP.SNAP.GROUP_STRUCTURE"); viol != 0 || unver != 0 {
+		t.Errorf("recovery group classified before its reset: got %d Violation / %d Unverifiable, want 0 / 0",
+			viol, unver)
 	}
 }
 
