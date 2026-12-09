@@ -386,6 +386,7 @@ func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
 	}
 	e.mbp.leftCount[ch] = last
 	e.mbp.wipeChannel(ch)
+	e.flushMBPHeld(ch, false, "the channel entered a new era")
 	// The stragglers of an earlier era end with the era after it.
 	e.closeMBPStraggler(ch)
 	if port == core.PortSnapshot {
@@ -560,6 +561,9 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// The recovery snapshot is out of cycle: MBP.SNAP.CYCLE_PERIOD does not
 			// count it as a periodic one.
 			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m), f.Header.SendTS)
+			// A mismatch of a group that this reset precedes was compared with the
+			// ladder the reset discards.
+			e.dropMBPHeldForReset(ch, k.instrID, instrResetNewAnchorSeq(m))
 			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
 			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
 			//
@@ -1135,24 +1139,14 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			e.unverified(oracle, core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
-		case len(d) > 0 && !e.mbpMktdataReached(in, ch, open.anchor):
-			// **A mismatch counts only when the delta port is at the Anchor Seq.**
-			// The snapshot is the state after every mktdata datagram with a
-			// Sequence Number at or below its Anchor Seq (spec, Snapshot Anchor
-			// Seq). An InstrumentReset is one of those datagrams. The publisher
-			// sends the reset first and the recovery group after it, but the two
-			// travel on different ports, so this engine can complete the group
-			// before it classifies the reset. The ladder here is then the one that
-			// the reset discards. A reset does not move Per-Instrument Seq, so the
-			// check on Last Instrument Seq above cannot see it (#152). A match
-			// needs no such wait: it shows that the deltas reconstruct the ladder.
-			e.unverified(oracle, core.ReasonPending, core.PortSnapshot, seq, ch, open.key.instrID,
-				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the delta port is not yet at the group's Anchor Seq %d, and an InstrumentReset at or before it can discard the ladder",
-					open.lastK, len(d), open.anchor))
 		case len(d) > 0:
-			e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID,
-				fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
-					open.lastK, len(d), describeMBPDiff(d)))
+			// The verdict waits for the delta port to reach the Anchor Seq: see
+			// mbpHeldMismatch.
+			detail := fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
+				open.lastK, len(d), describeMBPDiff(d))
+			if !e.holdMBPMismatch(in, ch, open.key.instrID, open.anchor, seq, detail) {
+				e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID, detail)
+			}
 		default:
 			// A match settles the wait only when deltas past the baseline were
 			// replayed: then the deltas reconstruct this address's ladder. A group at
@@ -1249,33 +1243,4 @@ func describeMBPDiff(d []mbpLevelDiff) string {
 			x.key.side, x.key.price, x.fromBook, x.fromSnap)
 	}
 	return out
-}
-
-// mbpMktdataReached reports whether the engine has classified the mktdata series
-// of the instrument's delta address on channel ch through anchor. Without a delta
-// address it uses the address in front of the engine.
-//
-// **The mktdata series must be in the era of the group.** Anchor Seq is a number
-// of the group's era. The snapshot port can enter a new era before the mktdata
-// port does, and a baseline from a snapshot alone sets Last Instrument Seq, so the
-// diff can run with no delta of the new era. The mktdata Sequence Number of the
-// old era is then not comparable with the anchor. An older mktdata era has not
-// reached the anchor. For a newer one, the Sequence Number decides, which can only
-// keep a mismatch pending.
-func (e *Engine) mbpMktdataReached(in *mbpInstr, ch uint8, anchor uint64) bool {
-	src := e.curSrc
-	if in.deltaSrc.IsValid() {
-		src = in.deltaSrc
-	}
-	mk, ok := e.ports[instanceKey{src: src, port: core.PortMktData, ch: ch}]
-	if !ok || mk.lastSeq == nil {
-		return false
-	}
-	// An era wipe also clears the delta address, so a delta address on another
-	// host is always one that sent a delta of this era.
-	if sp, ok := e.ports[instanceKey{src: e.curSrc, port: core.PortSnapshot, ch: ch}]; ok &&
-		mk.order == sp.order && mk.eraPos < sp.eraPos {
-		return false
-	}
-	return *mk.lastSeq >= anchor
 }

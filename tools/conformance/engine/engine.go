@@ -60,7 +60,10 @@ type Engine struct {
 	// graded against. See withMBPEra.
 	mbpStale      bool
 	mbpStragglers map[uint8]*mbpStraggler
-	now           func() time.Time
+	// mbpHeld holds the market-by-price reconstruction mismatches that wait for
+	// the mktdata series to reach their Anchor Seq. See mbpHeldMismatch.
+	mbpHeld []mbpHeldMismatch
+	now     func() time.Time
 	// reorder buffers and seq trackers, one per channel instance — per (source
 	// address, port, channel). Sequencing keys on the instance and never on the
 	// channel (GLOSSARY.md): two publishers may serve one channel on one group and
@@ -1081,6 +1084,9 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		}
 		// Snapshot groups that waited for this point of the series can be judged.
 		e.snapCycleMktdata(f.Header.ChannelID)
+		if e.cfg.Feed == core.FeedMBP {
+			e.drainMBPHeld(f.Header.ChannelID)
+		}
 	}
 
 	// The snapshot cycle rules read the Send Timestamp and the loss marks of every
@@ -1268,6 +1274,7 @@ func (e *Engine) EndRun() {
 	e.flushOpenSnaps()
 	e.closeMBPStragglers()
 	e.flushOpenMBPSnaps()
+	e.flushMBPHeld(0, true, "the run ended")
 
 	// Task 22: reset-recovery and round-robin end-of-run checks.
 	e.checkResetSnapshotFollows()
