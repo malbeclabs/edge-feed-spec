@@ -1254,11 +1254,28 @@ func describeMBPDiff(d []mbpLevelDiff) string {
 // mbpMktdataReached reports whether the engine has classified the mktdata series
 // of the instrument's delta address on channel ch through anchor. Without a delta
 // address it uses the address in front of the engine.
+//
+// **The mktdata series must be in the era of the group.** Anchor Seq is a number
+// of the group's era. The snapshot port can enter a new era before the mktdata
+// port does, and a baseline from a snapshot alone sets Last Instrument Seq, so the
+// diff can run with no delta of the new era. The mktdata Sequence Number of the
+// old era is then not comparable with the anchor. An older mktdata era has not
+// reached the anchor. For a newer one, the Sequence Number decides, which can only
+// keep a mismatch pending.
 func (e *Engine) mbpMktdataReached(in *mbpInstr, ch uint8, anchor uint64) bool {
 	src := e.curSrc
 	if in.deltaSrc.IsValid() {
 		src = in.deltaSrc
 	}
 	mk, ok := e.ports[instanceKey{src: src, port: core.PortMktData, ch: ch}]
-	return ok && mk.lastSeq != nil && *mk.lastSeq >= anchor
+	if !ok || mk.lastSeq == nil {
+		return false
+	}
+	// An era wipe also clears the delta address, so a delta address on another
+	// host is always one that sent a delta of this era.
+	if sp, ok := e.ports[instanceKey{src: e.curSrc, port: core.PortSnapshot, ch: ch}]; ok &&
+		mk.order == sp.order && mk.eraPos < sp.eraPos {
+		return false
+	}
+	return *mk.lastSeq >= anchor
 }

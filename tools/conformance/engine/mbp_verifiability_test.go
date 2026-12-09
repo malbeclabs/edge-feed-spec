@@ -792,6 +792,43 @@ func TestMBPRecoveryGroupBeforeItsResetIsNotDiffed(t *testing.T) {
 	}
 }
 
+// The mktdata series of an older era has not reached an Anchor Seq of the group's
+// era. The snapshot port enters the new Reset Count first. A group of the new era
+// becomes the baseline, and it sets Last Instrument Seq without a delta, so the
+// next group of the era is diffed while mktdata still holds Sequence Number 5 of
+// the old era. That number is not comparable with the new era's Anchor Seq 2.
+func TestMBPMismatchWaitsForTheMktdataOfTheGroupsEra(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	snap := map[uint8]uint64{}
+	group := func(era uint8, anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		next := func() uint64 { s := snap[era]; snap[era]++; return s }
+		out := []mbpStep{mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+		}
+		return append(out, mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+	}
+	var steps []mbpStep
+	for k := uint32(1); k <= 5; k++ {
+		steps = append(steps, mbpFrame(core.PortMktData, uint64(k), 0, 1, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(1, mbpClearSideBid, mbpActionNew, k, 100+int64(k), 5)))
+	}
+	// The new era on the snapshot port: a baseline, then a group with another
+	// ladder at the same Last Instrument Seq.
+	steps = append(steps, group(2, 1, 1, 4, bid(300, 1))...)
+	steps = append(steps, group(2, 2, 2, 4, bid(400, 1))...)
+
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, oracle); viol != 0 {
+		t.Errorf("mismatch while mktdata is in the old era: %d violation(s), want 0", viol)
+	}
+	if got := countByReason(fs, oracle, core.ReasonPending); got != 1 {
+		t.Errorf("mismatch while mktdata is in the old era: %d pending, want 1", got)
+	}
+}
+
 // An orphan level names no instrument. Reporting 0 read as "instrument 0" and
 // misattributed a real capture's burst to SOL during phoenix#163's diagnosis (#53).
 // An orphan `SnapshotEnd` beside it *does* carry the field, so the flag has to
