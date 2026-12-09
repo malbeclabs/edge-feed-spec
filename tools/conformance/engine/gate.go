@@ -800,6 +800,9 @@ func (e *Engine) checkMBO(f *wire.Frame, ch uint8, corrupt bool) {
 			instrID := instrResetInstrumentID(m)
 			newAnchor := instrResetNewAnchorSeq(m)
 			e.mbo.onInstrumentReset(ch, instrID, newAnchor, frameSeq)
+			// The recovery snapshot is out of cycle: SNAP.CYCLE_PERIOD does not
+			// count it as a periodic one.
+			e.snapCycleReset(ch, instrID, newAnchor, f.Header.SendTS)
 
 		case wire.TypeBatchBoundary:
 			if m.Length != expectedMsgLen(e.cfg.Feed, f.Header.SchemaVersion, m.Type) {
@@ -1442,6 +1445,12 @@ func (e *Engine) handleSnapEnd(m wire.Message, ch uint8, snapPortSeq uint64) {
 				fmt.Sprintf("instrument %d: received %d SnapshotOrders but TotalOrders=%d (under-count)",
 					open.instrID, open.received, open.total), reason)
 		}
+	}
+
+	// SNAP.CYCLE_PERIOD: a group whose End names its own instrument completed a
+	// snapshot of that instrument, whatever its contents.
+	if endInstrID == open.instrID {
+		e.snapCycleComplete(ch, open.instrID, open.anchorSeq, snapPortSeq)
 	}
 
 	// Task 22: cross-port reset-recovery check.

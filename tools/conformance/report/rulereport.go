@@ -368,6 +368,32 @@ func outcomeString(s core.Status) string {
 	}
 }
 
+// ruleReportPass is one entry of snapshot_pass: the observed pass time of one
+// snapshot-port channel instance, in seconds.
+type ruleReportPass struct {
+	Instance   ruleReportInstance `json:"instance"`
+	Intervals  uint64             `json:"intervals"`
+	P50Seconds float64            `json:"p50_seconds"`
+	MaxSeconds float64            `json:"max_seconds"`
+}
+
+// snapshotPasses renders meta's pass times. The destination port is the snapshot
+// port of the run.
+func (r *RuleReport) snapshotPasses(in []SnapshotPass) []ruleReportPass {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ruleReportPass, 0, len(in))
+	for _, p := range in {
+		out = append(out, ruleReportPass{
+			Instance: ruleReportInstance{SourceAddr: p.SourceAddr.Unmap().String(), ChannelID: p.ChannelID,
+				DstPort: r.ports[core.PortSnapshot]},
+			Intervals: p.Intervals, P50Seconds: p.P50.Seconds(), MaxSeconds: p.Max.Seconds(),
+		})
+	}
+	return out
+}
+
 // WriteRuleReport writes the rule report to path in one os.WriteFile call. meta
 // gives the build, the read error and the capture drops, the same values the
 // counts report carries. unplaced_findings is the number of findings that the
@@ -387,9 +413,13 @@ func WriteRuleReport(r *RuleReport, path string, meta Meta) error {
 		CaptureDrops uint64            `json:"capture_drops"`
 		Unplaced     uint64            `json:"unplaced_findings"`
 		Rules        []ruleReportEntry `json:"rules"`
+		// SnapshotPass is absent unless the run sets --expect-snapshot-cycle and
+		// observed at least one interval, so a reader of an older report sees no
+		// change.
+		SnapshotPass []ruleReportPass `json:"snapshot_pass,omitempty"`
 	}{ReportFormat: RuleReportFormat, Feed: string(r.feed), Version: meta.Version,
 		Commit: meta.Commit, ReadError: readErr, CaptureDrops: meta.CaptureDrops,
-		Unplaced: r.unplaced, Rules: r.sortedEntries()}
+		Unplaced: r.unplaced, Rules: r.sortedEntries(), SnapshotPass: r.snapshotPasses(meta.SnapshotPasses)}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err

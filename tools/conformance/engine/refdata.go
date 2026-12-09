@@ -393,6 +393,7 @@ func (rs *refdataState) drop(k refdataKey) {
 	}
 	rs.e.decideNeverReachesReady(k, s, 0, true, true)
 	rs.e.dropUnknown(s)
+	rs.e.snapCycleDropSet(k)
 	delete(rs.channels, k)
 	delete(rs.e.sessionEnd, k)
 }
@@ -551,6 +552,10 @@ func (rs *refdataState) onManifestSummary(k refdataKey, valid uint8, seq uint16,
 		rs.e.Emit("REFDATA.MANIFEST_SEQ_NONZERO_WHEN_VALID", st, core.PortRefData, frameSeq, ch, 0, detail)
 		// Do not seed subscriber state from an incoherent summary.
 		return
+	}
+	// The snapshot cycle rules date a set change from its first summary.
+	if valid == 1 {
+		rs.e.snapCycleSummary(k, seq, sendTS)
 	}
 
 	// REFDATA.VALID_FLAG_WHILE_SERVING: after an established non-empty set, Valid
@@ -1026,6 +1031,9 @@ func (rs *refdataState) onInstrumentDef(k refdataKey, instrID uint32, manifestSe
 		// set so it can drop trackers for instruments removed by the seq bump.
 		// Only trackers for this refdata channel are pruned.
 		rs.notifyMBO(k, s.setSnapshot)
+		// The snapshot cycle rules read the same set, and the moment each
+		// instrument entered it.
+		rs.e.snapCycleManifest(k, s.setSnapshot, s.setSnapshotSeq, sendTS)
 	}
 
 	// Task 15: track def retransmissions for DEFINITION_CYCLE_COVERAGE and

@@ -319,7 +319,7 @@ func Run(opts RunOpts) int {
 
 	if ruleRep != nil {
 		meta := report.Meta{Version: opts.Version, Commit: opts.Commit, Strict: opts.Cfg.Strict,
-			ReadErr: readErr, CaptureDrops: captureDrops}
+			ReadErr: readErr, CaptureDrops: captureDrops, SnapshotPasses: eng.SnapshotPasses()}
 		if err := report.WriteRuleReport(ruleRep, opts.RuleReport, meta); err != nil {
 			fmt.Fprintf(os.Stderr, "dz-conformance: rule report: %v\n", err)
 			reportErr = err

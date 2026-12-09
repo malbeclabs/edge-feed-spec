@@ -130,6 +130,24 @@ type Engine struct {
 	// reader that counts the eras of one instance needs a count that does
 	// neither. Bounded by maxEraCounts; see noteEra.
 	eraCounts map[instanceKey]*eraCount
+	// snapCycleSets holds the published set that the snapshot cycle rules read,
+	// for each refdata instance (source IP address, Channel ID), as the
+	// reference-data state keys it. snapCycleLatest names, per channel, the
+	// instance that froze a set last: an address that sends no refdata reads it.
+	// See snapCycleManifest and snapCycleSetFor.
+	snapCycleSets   map[refdataKey]*snapCycleSetState
+	snapCycleLatest map[uint8]refdataKey
+	// snapClocks holds, per publisher (source IP address, Channel ID), the Send
+	// Timestamp range of its datagrams on all ports in each era. It is the
+	// window of the snapshot cycle rules. See snapCycleTouch.
+	snapClocks map[refdataKey]*snapClock
+	// snapResets holds, per publisher (source IP address, Channel ID), the
+	// InstrumentResets of its current era whose recovery snapshot has not been
+	// judged. See snapCycleReset.
+	snapResets map[refdataKey]*snapResetState
+	// snapPass holds the observed pass time of each snapshot-port channel
+	// instance, for the rule report. See SnapshotPasses.
+	snapPass map[instanceKey]*passSampler
 }
 
 // eraCount is the era count of one channel instance: the era it last saw, by
@@ -363,6 +381,14 @@ func (e *Engine) evictOldestInstance() {
 	// buffer still exist for the verdicts it decides.
 	if oldest.port == core.PortRefData && e.refdata != nil {
 		e.refdata.drop(refdataKey{src: oldest.src, ch: oldest.ch})
+	}
+	// The snapshot cycle state goes with the tracker too. Its open tails are
+	// reported now, as unverifiable: the buffer is discarded, not classified.
+	if oldest.port == core.PortSnapshot && oldestPT.snapCycle != nil {
+		prev := e.curSrc
+		e.curSrc = oldest.src
+		e.snapCycleClose(oldestPT, oldest.ch, true)
+		e.curSrc = prev
 	}
 	dropped := false
 	for range oldestPT.drainAll() {
@@ -813,6 +839,13 @@ func (e *Engine) Process(src netip.Addr, f *wire.Frame, port core.Port, sf []wir
 
 	// Step 2: advance era and enqueue the new-era item (on a Reset Count change).
 	if res.advanceEra {
+		// The snapshot cycle window of the old era ends with its last datagram,
+		// which the drain above classified. Judged while the tracker still holds
+		// the old era, so the findings name it.
+		if port == core.PortSnapshot {
+			e.curSrc = src
+			e.snapCycleClose(pt, f.Header.ChannelID, false)
+		}
 		pt.advanceEra(res.newEra)
 		// The advance ends a run of stragglers: the port dropped the first datagrams
 		// of the era it enters, so the era starts tainted, not clean. The rules
@@ -961,6 +994,9 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 	// port rather than by the per-series era advance in Process.
 	e.mbpObserveEra(pt, port, f.Header.ChannelID)
 
+	// The snapshot cycle window is the publisher's datagrams on every port.
+	e.snapCycleTouch(pt, port, f.Header.ChannelID, f.Header.Sequence, f.Header.SendTS)
+
 	// FRAME.SEQ_RESET_GAP: backward seq motion without a reset-count change is
 	// a publisher violation. A plain forward gap is transport loss (not a violation).
 	// res.gapBefore is true for forward gaps; backward motion (seq < lastSeq)
@@ -1043,6 +1079,14 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		case core.FeedMBP:
 			e.withMBPEra(f.Header.ChannelID, func() { e.checkMBP(f, f.Header.ChannelID) })
 		}
+		// Snapshot groups that waited for this point of the series can be judged.
+		e.snapCycleMktdata(f.Header.ChannelID)
+	}
+
+	// The snapshot cycle rules read the Send Timestamp and the loss marks of every
+	// accepted snapshot-port datagram, before its groups complete.
+	if port == core.PortSnapshot {
+		e.snapCycleObserve(pt, f)
 	}
 
 	// Snapshot-port routing: MBO snapshot counters rules.
@@ -1204,6 +1248,10 @@ func (e *Engine) Flush() {
 // SNAP.ROUND_ROBIN_COVERS_MANIFEST (Task 22): after ≥2 clean snapshot cycles,
 // any manifest-ready instrument with no completed snapshots fires this rule.
 //
+// SNAP.CYCLE_PERIOD / MBP.SNAP.CYCLE_PERIOD: the open tail of each instrument on
+// each snapshot-port channel instance, and each instrument of the published set
+// that the window never snapshotted. See engine/snapcycle.go.
+//
 // REFDATA.VALID_FLAG_WHILE_SERVING: each channel's held Valid=0 verdict, which
 // could not be decided when the summary arrived because the EndOfSession that
 // settles it comes from the other port.
@@ -1224,6 +1272,11 @@ func (e *Engine) EndRun() {
 	// Task 22: reset-recovery and round-robin end-of-run checks.
 	e.checkResetSnapshotFollows()
 	e.checkRoundRobinCoversManifest()
+
+	// SNAP.CYCLE_PERIOD / MBP.SNAP.CYCLE_PERIOD: the open tail of every
+	// instrument, and the instruments of the published set the window never
+	// snapshotted.
+	e.snapCycleEndRun()
 
 	if e.refdata == nil {
 		return

@@ -4,6 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/malbeclabs/edge-feed-spec/tools/conformance/core"
@@ -47,8 +49,8 @@ func main() {
 	expectManifestCadence := fs.Duration("expect-manifest-cadence", 0, "expected manifest cadence (e.g. 1s); enables REFDATA.MANIFEST_CADENCE")
 	expectDefinitionCycle := fs.Duration("expect-definition-cycle", 0, "expected definition-cycle duration; enables REFDATA.DEFINITION_CYCLE_COVERAGE")
 	expectHeartbeat := fs.Duration("expect-heartbeat", 0, "expected heartbeat interval; enables HEARTBEAT.CADENCE")
-	// expect-snapshot-cycle: snap-cycle rule wired in Phase 3; accepted here for forward compatibility.
-	expectSnapshotCycle := fs.Duration("expect-snapshot-cycle", 0, "expected snapshot cycle duration (wired in Phase 3)")
+	var expectSnapshotCycle snapshotCycleFlag
+	fs.Var(&expectSnapshotCycle, "expect-snapshot-cycle", "expected snapshot cycle period, slack included: one duration for every channel (11000ms), a period for each channel (1=15s,2=60s), or both (11000ms,2=60s); enables SNAP.CYCLE_PERIOD (mbo) and MBP.SNAP.CYCLE_PERIOD (mbp)")
 
 	// Output
 	jsonReport := fs.String("json-report", "", "write JSON findings report to this path")
@@ -91,8 +93,10 @@ func main() {
 		ExpectManifestCadence: *expectManifestCadence,
 		ExpectDefinitionCycle: *expectDefinitionCycle,
 		ExpectHeartbeat:       *expectHeartbeat,
-		ExpectSnapshotCycle:   *expectSnapshotCycle,
-		SourceRegistry:        nil, // set in Run() from --source-registry or DefaultSourceRegistry
+		ExpectSnapshotCycle:   expectSnapshotCycle.all,
+
+		ExpectSnapshotCycleByChannel: expectSnapshotCycle.byChannel,
+		SourceRegistry:               nil, // set in Run() from --source-registry or DefaultSourceRegistry
 	}
 
 	opts := RunOpts{
@@ -141,4 +145,67 @@ type RunOpts struct {
 	// build_info label the same build (they are package-main vars, invisible to report).
 	Version string
 	Commit  string
+}
+
+// snapshotCycleFlag is --expect-snapshot-cycle: a comma-separated list of a
+// duration for every channel and CHANNEL=DURATION items for single channels. A
+// plain duration, the form the flag first took, still sets every channel. The
+// market-by-price spec says the period MUST be tuned to each channel's level
+// count, so one run can need a different value for each channel.
+type snapshotCycleFlag struct {
+	all       time.Duration
+	byChannel map[uint8]time.Duration
+	allSet    bool
+}
+
+func (f *snapshotCycleFlag) String() string {
+	if f == nil {
+		return ""
+	}
+	var parts []string
+	if f.allSet {
+		parts = append(parts, f.all.String())
+	}
+	for ch := 0; ch < 256; ch++ {
+		if d, ok := f.byChannel[uint8(ch)]; ok {
+			parts = append(parts, fmt.Sprintf("%d=%v", ch, d))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func (f *snapshotCycleFlag) Set(s string) error {
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		chStr, durStr, perChannel := strings.Cut(item, "=")
+		if !perChannel {
+			durStr = chStr
+		}
+		d, err := time.ParseDuration(durStr)
+		if err != nil {
+			return fmt.Errorf("%q: %w", item, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("%q: a period cannot be negative", item)
+		}
+		if !perChannel {
+			if f.allSet {
+				return fmt.Errorf("%q: a second period for every channel", item)
+			}
+			f.all, f.allSet = d, true
+			continue
+		}
+		ch, err := strconv.ParseUint(chStr, 10, 8)
+		if err != nil {
+			return fmt.Errorf("%q: Channel ID must be 0-255", item)
+		}
+		if f.byChannel == nil {
+			f.byChannel = make(map[uint8]time.Duration)
+		}
+		if _, dup := f.byChannel[uint8(ch)]; dup {
+			return fmt.Errorf("%q: a second period for channel %d", item, ch)
+		}
+		f.byChannel[uint8(ch)] = d
+	}
+	return nil
 }

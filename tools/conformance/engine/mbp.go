@@ -557,6 +557,9 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// The reset discards level state and requires a recovery snapshot
 			// before deltas resume, so the reconstruction restarts from there.
 			in.restart()
+			// The recovery snapshot is out of cycle: MBP.SNAP.CYCLE_PERIOD does not
+			// count it as a periodic one.
+			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m), f.Header.SendTS)
 			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
 			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
 			if open := e.mbp.open[ch]; open != nil && open.key == k {
@@ -874,6 +877,7 @@ func (e *Engine) checkMBPSnapshot(f *wire.Frame, ch uint8, seq uint64) {
 						k.instrID, prev.key.instrID), mbpReason(st))
 			}
 			e.mbp.sawBegin[ch] = true
+			e.snapCycleBegin(ch, k.instrID, snapshotBeginAnchorSeq(m))
 			e.mbp.open[ch] = &mbpOpenSnap{
 				key:                k,
 				snapID:             snapshotBeginSnapshotID(m),
@@ -934,6 +938,11 @@ func (e *Engine) checkMBPSnapshot(f *wire.Frame, ch uint8, seq uint64) {
 func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	open := e.mbp.open[ch]
 	instrID := snapshotEndInstrumentID(m)
+	// MBP.SNAP.CYCLE_PERIOD tracks the group of each channel instance itself: the
+	// open group above is shared by every publisher of the channel. A group
+	// whose End names its own instrument completed a snapshot of that
+	// instrument, whatever its contents.
+	e.snapCycleEnd(ch, instrID, seq)
 	if open == nil {
 		st, rsn := e.mbpOrphanStatus(ch)
 		e.Emit("MBP.SNAP.GROUP_STRUCTURE", st, core.PortSnapshot, seq, ch, instrID,
