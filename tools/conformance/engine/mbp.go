@@ -104,14 +104,19 @@ type mbpInstr struct {
 	base    map[mbpLevelKey]uint64
 	baseK   uint32
 	baseSet bool
-	// baseLoss holds the channel's market-data loss counters when the engine
-	// adopted base. A market-data datagram lost after it can carry an
-	// InstrumentReset of this instrument, which the Per-Instrument Seq does not
-	// show, so a mismatch after such a loss is not the publisher's (#154).
-	baseLoss mbpLossMark
+	// baseAnchor is the Anchor Seq of the group that gave base. A market-data
+	// datagram lost after it can carry an InstrumentReset of this instrument,
+	// which the Per-Instrument Seq does not show, so a mismatch after such a
+	// loss is not the publisher's (#154). See Engine.mbpLossSinceBase.
+	baseAnchor uint64
+	// baseDropped is the arrival-time drop counter (intakeTuple.mktdataDropped)
+	// of the datagram that completed base. These drops have no Sequence Number,
+	// so a drop after it can be any datagram after the baseline.
+	baseDropped uint64
 	// baseCaptureEpoch is the capture-loss epoch of the datagram that completed
-	// base. A later epoch says that the recorder admitted a drop since, so a loss
-	// after the baseline is the recorder's (capture_loss), not the network's.
+	// base. A later epoch says that the recorder admitted a drop since, so a
+	// drop after the baseline is the recorder's (capture_loss), not the
+	// network's.
 	baseCaptureEpoch uint64
 	journal          []mbpJournalEntry
 	overflow         bool
@@ -248,6 +253,12 @@ type mbpOpenSnap struct {
 
 type mbpState struct {
 	instr map[mbpInstrKey]*mbpInstr
+	// gaps holds, per channel, the mktdata Sequence Numbers that the channel
+	// lost in this era: a forward gap in the series, or a datagram truncated in
+	// transit. At most maxMBPGaps ranges stay. evicted covers the ranges that
+	// the bound discarded. See Engine.mbpLossSinceBase.
+	gaps    map[uint8][]mbpGapRange
+	evicted map[uint8]mbpGapRange
 	// open holds the group in flight, **keyed by channel**.
 	//
 	// The spec's non-interleaving rule scopes to one instrument stream, and a
@@ -274,6 +285,8 @@ type mbpState struct {
 func newMBPState() *mbpState {
 	return &mbpState{
 		instr:      make(map[mbpInstrKey]*mbpInstr),
+		gaps:       make(map[uint8][]mbpGapRange),
+		evicted:    make(map[uint8]mbpGapRange),
 		open:       make(map[uint8]*mbpOpenSnap),
 		sawBegin:   make(map[uint8]bool),
 		resetCount: make(map[uint8]uint8),
@@ -312,6 +325,8 @@ func (s *mbpState) wipeChannel(ch uint8) {
 		}
 	}
 	delete(s.open, ch)
+	delete(s.gaps, ch)
+	delete(s.evicted, ch)
 }
 
 func (e *Engine) ensureMBP() {
@@ -833,14 +848,79 @@ func (m *mbpLossMark) spend(now mbpLossMark) {
 	m.dropped = max(m.dropped, now.dropped)
 }
 
-// mbpBaseLossReason names the owner of a market-data loss after a baseline: the
-// recorder (capture_loss) when it admitted a drop between the baseline's capture
-// epoch base and now, otherwise the network (loss).
-func mbpBaseLossReason(base, now uint64) string {
-	if now != base {
-		return core.ReasonCaptureLoss
+// mbpGapRange is a range of mktdata Sequence Numbers that a channel lost.
+// capture is true when the recorder admitted a drop before the datagram that
+// showed the loss, so the recorder owns it.
+type mbpGapRange struct {
+	from, to uint64
+	capture  bool
+}
+
+// maxMBPGaps bounds the ranges that each channel keeps.
+const maxMBPGaps = 256
+
+// mbpNoteGap records that the channel lost the mktdata Sequence Numbers from
+// through to, in the state of the era of the datagram in front of the engine.
+// Past maxMBPGaps, the oldest range goes into evicted, which keeps the highest
+// Sequence Number that the discarded ranges covered.
+func (e *Engine) mbpNoteGap(ch uint8, from, to uint64, capture bool) {
+	if e.cfg.Feed != core.FeedMBP || e.mbp == nil {
+		return
 	}
-	return core.ReasonLoss
+	e.withMBPEra(ch, func() {
+		s := e.mbp
+		g := append(s.gaps[ch], mbpGapRange{from: from, to: to, capture: capture})
+		if len(g) > maxMBPGaps {
+			old, ev := g[0], s.evicted[ch]
+			ev.to = max(ev.to, old.to)
+			ev.capture = ev.capture || old.capture
+			s.evicted[ch] = ev
+			g = g[1:]
+		}
+		s.gaps[ch] = g
+	})
+}
+
+// mbpLossSinceBase reports whether the channel lost a market-data datagram that
+// can be an InstrumentReset between a baseline and a group, and names the owner.
+//
+// **By Sequence Number, not by the order of classification.** The baseline is
+// the ladder after every mktdata datagram at or below its Anchor Seq, and the
+// group is the ladder after every one at or below its own. So only a datagram
+// with a Sequence Number after baseAnchor and at or below anchor can discard the
+// ladder between them. The ports drain apart: the engine can count the gap
+// before it adopts the baseline, or count a gap after the group's anchor before
+// it completes the group. A counter read at adoption missed the first and
+// excused a defect for the second.
+//
+// The ranges are per channel, as the rest of the market-by-price state is. A gap
+// of any instance of the channel counts. A drop with no Sequence Number (a
+// datagram lost with an evicted instance, or one too short to name its channel)
+// counts when it came after the datagram that completed the baseline, in arrival
+// order.
+func (e *Engine) mbpLossSinceBase(ch uint8, baseAnchor, anchor, baseDropped, baseEpoch uint64) (bool, string) {
+	lost, capture := false, false
+	in := func(r mbpGapRange) {
+		if r.to > baseAnchor && r.from <= anchor {
+			lost, capture = true, capture || r.capture
+		}
+	}
+	for _, r := range e.mbp.gaps[ch] {
+		in(r)
+	}
+	if ev, ok := e.mbp.evicted[ch]; ok && ev.to > baseAnchor {
+		lost, capture = true, capture || ev.capture
+	}
+	if !lost && e.curMktdataDropped > baseDropped {
+		lost, capture = true, e.curCaptureEpoch != baseEpoch
+	}
+	switch {
+	case !lost:
+		return false, ""
+	case capture:
+		return true, core.ReasonCaptureLoss
+	}
+	return true, core.ReasonLoss
 }
 
 // mbpReason renders the bounded metric reason that pairs with the status above.
@@ -1150,6 +1230,7 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 				open.lastK, in.lastSeq))
 	default:
 		d := diffMBPLevels(in.stateAsOf(open.lastK), open.levels)
+		lost, lossReason := e.mbpLossSinceBase(ch, in.baseAnchor, open.anchor, in.baseDropped, in.baseCaptureEpoch)
 		switch {
 		case len(d) > 0 && in.replacedSrc.IsValid():
 			// A group from another address replaced the baseline, and no delta has
@@ -1158,7 +1239,7 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			e.unverified(oracle, core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
-		case len(d) > 0 && in.baseLoss.behind(e.mbpLossNow(ch)):
+		case len(d) > 0 && lost:
 			// **A lost market-data datagram can carry an InstrumentReset.** The
 			// reset discards the ladder and does not move the Per-Instrument Seq,
 			// so its loss leaves no gap in the instrument's series. The recovery
@@ -1170,8 +1251,8 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			// which the next datagram spends, so a drop that the recorder admitted
 			// before this group would read as the network's.
 			e.emitOwnReason(oracle, core.Unverifiable, core.PortSnapshot, seq, ch, open.key.instrID,
-				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder",
-					open.lastK, len(d)), mbpBaseLossReason(in.baseCaptureEpoch, e.curCaptureEpoch))
+				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram between the baseline's Anchor Seq %d and the group's %d, and a lost InstrumentReset discards the ladder",
+					open.lastK, len(d), in.baseAnchor, open.anchor), lossReason)
 		case len(d) > 0:
 			// The verdict waits for the delta port to reach the Anchor Seq: see
 			// mbpHeldMismatch.
@@ -1203,7 +1284,8 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	in.base = open.levels
 	in.baseK = open.lastK
 	in.baseSet = true
-	in.baseLoss = e.mbpLossNow(ch)
+	in.baseAnchor = open.anchor
+	in.baseDropped = e.curMktdataDropped
 	in.baseCaptureEpoch = e.curCaptureEpoch
 	in.baseSrc = e.curSrc
 	if fromNewAddress {

@@ -26,7 +26,8 @@ import (
 //     unverifiable, reason transition;
 //   - the mktdata series reaches the anchor with no such reset: a violation, or
 //     unverifiable, reason loss, when the channel lost a market-data datagram
-//     after the baseline, which can be a lost reset (#154);
+//     between the baseline's Anchor Seq and the group's, which can be a lost
+//     reset (#154);
 //   - the mktdata series enters a later era, the channel enters a new era, or the
 //     run ends: unverifiable, reason pending.
 //
@@ -42,12 +43,12 @@ type mbpHeldMismatch struct {
 	// of snapSrc. order is nil when that tracker is not known.
 	order  *eraOrder
 	eraPos uint64
-	// loss is the instrument's baseLoss when the engine held the mismatch. A
-	// market-data loss after it, up to the anchor, makes the mismatch
-	// unverifiable, reason loss (#154).
-	loss mbpLossMark
-	// captureEpoch is the instrument's baseCaptureEpoch when the engine held the
-	// mismatch. It names the owner of a loss after it (mbpBaseLossReason).
+	// baseAnchor, baseDropped and captureEpoch are the instrument's baseline
+	// marks when the engine held the mismatch. A market-data loss after the
+	// baseline, up to the anchor, makes the mismatch unverifiable, reason loss
+	// (#154). See Engine.mbpLossSinceBase.
+	baseAnchor   uint64
+	baseDropped  uint64
 	captureEpoch uint64
 	detail       string
 }
@@ -62,7 +63,8 @@ const maxMBPHeld = 1024
 func (e *Engine) holdMBPMismatch(in *mbpInstr, ch uint8, instrID uint32, anchor, seq uint64, detail string) bool {
 	h := mbpHeldMismatch{
 		ch: ch, instrID: instrID, anchor: anchor, snapSeq: seq,
-		snapSrc: e.curSrc, deltaSrc: e.curSrc, loss: in.baseLoss, captureEpoch: in.baseCaptureEpoch, detail: detail,
+		snapSrc: e.curSrc, deltaSrc: e.curSrc, baseAnchor: in.baseAnchor, baseDropped: in.baseDropped,
+		captureEpoch: in.baseCaptureEpoch, detail: detail,
 	}
 	if in.deltaSrc.IsValid() {
 		h.deltaSrc = in.deltaSrc
@@ -132,9 +134,9 @@ func (e *Engine) drainMBPHeld(ch uint8) {
 		}
 		switch e.mbpHeldState(&h) {
 		case mbpHeldReached:
-			if h.loss.behind(e.mbpLossNow(ch)) {
-				e.decideMBPHeld(h, core.Unverifiable, mbpBaseLossReason(h.captureEpoch, e.curCaptureEpoch),
-					fmt.Sprintf("the channel lost a market-data datagram after the baseline, and a lost InstrumentReset discards the ladder; %s", h.detail))
+			if lost, reason := e.mbpLossSinceBase(ch, h.baseAnchor, h.anchor, h.baseDropped, h.captureEpoch); lost {
+				e.decideMBPHeld(h, core.Unverifiable, reason,
+					fmt.Sprintf("the channel lost a market-data datagram between the baseline's Anchor Seq %d and the group's %d, and a lost InstrumentReset discards the ladder; %s", h.baseAnchor, h.anchor, h.detail))
 				continue
 			}
 			e.decideMBPHeld(h, core.Violation, "", h.detail)

@@ -1030,6 +1030,7 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		e.rep.TransportLoss(port, pt.src, res.missing)
 		if port == core.PortMktData {
 			e.mktdataGaps[f.Header.ChannelID]++
+			e.mbpNoteGap(f.Header.ChannelID, f.Header.Sequence-res.missing, f.Header.Sequence-1, pt.captureDirty)
 		}
 	}
 
@@ -1050,6 +1051,11 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 		if s.Transport {
 			ch := f.Header.ChannelID
 			e.markCorrupt(port, s.RuleID, &ch)
+			if port == core.PortMktData {
+				// A truncated datagram keeps its Sequence Number, and its lost
+				// deltas can include an InstrumentReset.
+				e.mbpNoteGap(ch, f.Header.Sequence, f.Header.Sequence, pt.captureDirty)
+			}
 			continue
 		}
 		e.Emit(s.RuleID, core.Violation, port, f.Header.Sequence, f.Header.ChannelID, 0, s.Detail)
