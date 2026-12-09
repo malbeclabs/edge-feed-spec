@@ -243,8 +243,10 @@ func TestSnapCycleCompliantRoundRobinPasses(t *testing.T) {
 
 // A pass of 30 s against a 10 s cycle violates on every interval. The window
 // opens with the refdata at 0 s, so the first snapshots of instruments 2 and 3,
-// at 11 s and 21 s, are heads of 11 s and 21 s. Instrument 1's last snapshot at
-// 91 s leaves a 20 s tail to the end at 111 s.
+// at 11 s and 21 s, are heads of 11 s and 21 s. The capture did not see the
+// publisher start the era, so a head of the first set is judged against two
+// cycles: 21 s violates, and 11 s is unverifiable, reason cold_start.
+// Instrument 1's last snapshot at 91 s leaves a 20 s tail to the end at 111 s.
 func TestSnapCycleSlowPassViolates(t *testing.T) {
 	c := newCycleTape(t, core.FeedMBP, cycleTest)
 	c.publish(0, 1, 1, 2, 3)
@@ -255,9 +257,12 @@ func TestSnapCycleSlowPassViolates(t *testing.T) {
 		c.snapAt(base+21, 3, uint64(i))
 	}
 	got := countCycle(t, c.end())
-	if got.viol != 12 || got.pass != 0 {
-		t.Errorf("30 s pass on a 10 s cycle: %d violation(s), %d pass(es); want 12 (9 intervals, 2 heads, 1 tail) and 0",
+	if got.viol != 11 || got.pass != 0 {
+		t.Errorf("30 s pass on a 10 s cycle: %d violation(s), %d pass(es); want 11 (9 intervals, 1 head, 1 tail) and 0",
 			got.viol, got.pass)
+	}
+	if got.unver[core.ReasonColdStart] != 1 || len(got.unver) != 1 {
+		t.Errorf("30 s pass on a 10 s cycle: unverifiable %v, want cold_start 1 (the 11 s head)", got.unver)
 	}
 }
 
@@ -276,10 +281,12 @@ func TestSnapCyclePassLongerThanCaptureViolatesOnTheTail(t *testing.T) {
 	if got.pass != 0 {
 		t.Errorf("pass longer than the capture: %d pass(es), want 0", got.pass)
 	}
-	// The window is 0 s (the refdata) to 33 s. Heads: 2 at 9 s, 3 at 17 s, 4 at
-	// 25 s, 5 at 33 s; three violate. Tails to 33 s: 1 at 32 s, 2 at 24 s, 3 at
-	// 16 s, 4 at 8 s; three violate. Instrument 6 was never snapshotted in 33 s.
-	want := map[uint32]int{1: 1, 2: 1, 3: 2, 4: 1, 5: 1, 6: 1}
+	// The window is 0 s (the refdata) to 33 s. Heads, judged against two cycles
+	// because the capture did not see the era start: 2 at 9 s, 3 at 17 s, 4 at
+	// 25 s, 5 at 33 s; two violate, and 3 is unverifiable, reason cold_start.
+	// Tails to 33 s: 1 at 32 s, 2 at 24 s, 3 at 16 s, 4 at 8 s; three violate.
+	// Instrument 6 was never snapshotted in 33 s.
+	want := map[uint32]int{1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
 	viol := map[uint32]int{}
 	for _, f := range fs {
 		if f.Status == core.Violation {
@@ -291,8 +298,8 @@ func TestSnapCyclePassLongerThanCaptureViolatesOnTheTail(t *testing.T) {
 			t.Errorf("instrument %d: %d violation(s), want %d", id, viol[id], want[id])
 		}
 	}
-	if len(got.unver) != 0 {
-		t.Errorf("pass longer than the capture: unverifiable %v, want none", got.unver)
+	if got.unver[core.ReasonColdStart] != 1 || len(got.unver) != 1 {
+		t.Errorf("pass longer than the capture: unverifiable %v, want cold_start 1 (instrument 3's head)", got.unver)
 	}
 }
 
@@ -1412,5 +1419,67 @@ func TestSnapCycleSetChangeBeforeFirstFreeze(t *testing.T) {
 					tc.first-20, got.viol, tc.viol)
 			}
 		})
+	}
+}
+
+// The publisher adds instrument 3 just before 1 s and snapshots it first at
+// first, within two cycles of the change. Only the start of the capture
+// differs: one sees the set before the change, the other starts after it and
+// sees only the new Manifest Seq, so it cannot tell that 3 is new. A head of
+// that first set longer than one cycle and not longer than two is then
+// unverifiable, reason cold_start. A longer head is still a violation.
+func TestSnapCycleChangeJustBeforeCapture(t *testing.T) {
+	run := func(t *testing.T, sawChange bool, first float64) cycleCounts {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		if sawChange {
+			c.publish(0, 1, 1, 2)
+		}
+		c.publish(1, 2, 1, 2, 3)
+		for ts := 1.0; ts <= 61; ts += 5 {
+			c.snapAt(ts, 1, uint64(ts*10))
+			c.snapAt(ts+1, 2, uint64(ts*10+1))
+		}
+		for ts := first; ts <= 61; ts += 8 {
+			c.snapAt(ts, 3, uint64(ts*10+2))
+		}
+		return countCycle(t, c.end())
+	}
+	for _, saw := range []bool{true, false} {
+		if got := run(t, saw, 15.5); got.viol != 0 {
+			t.Errorf("first snapshot 14.5 s after the change, capture saw the change %v: %d violation(s), want 0", saw, got.viol)
+		}
+	}
+	if got := run(t, false, 15.5); got.unver[core.ReasonColdStart] != 1 {
+		t.Errorf("capture after the change: unverifiable %v, want cold_start 1 (the head of instrument 3)", got.unver)
+	}
+	if got := run(t, false, 22.5); got.viol != 1 {
+		t.Errorf("first snapshot 21.5 s after the start of the window: %d violation(s), want 1", got.viol)
+	}
+}
+
+// An instrument of the first set that the window never snapshotted, in a
+// capture that did not see the publisher start the era: a window longer than
+// one cycle and not longer than two is unverifiable, reason cold_start, as a
+// head would be. A longer window is a violation.
+func TestSnapCycleColdFirstSetNeverSnapshotted(t *testing.T) {
+	for _, tc := range []struct {
+		end  float64
+		viol int
+		cold int
+	}{
+		{16, 0, 1},
+		{31, 1, 0},
+	} {
+		c := newCycleTape(t, core.FeedMBP, cycleTest)
+		c.publish(0, 1, 1, 2, 3)
+		for ts := 1.0; ts <= tc.end; ts += 5 {
+			c.snapAt(ts, 1, uint64(ts*10))
+			c.snapAt(ts+1, 2, uint64(ts*10+1))
+		}
+		got := countCycle(t, c.end())
+		if got.viol != tc.viol || got.unver[core.ReasonColdStart] != tc.cold {
+			t.Errorf("instrument 3 never snapshotted to %v s: %d violation(s), cold_start %d; want %d and %d",
+				tc.end, got.viol, got.unver[core.ReasonColdStart], tc.viol, tc.cold)
+		}
 	}
 }

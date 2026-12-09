@@ -48,6 +48,11 @@ import (
 //     in a set change starts its head at the change, and its limit is two cycles:
 //     the publisher "ensures the next snapshot cycle includes the new set"
 //     (Session Lifecycle, item 6), so the current cycle can end first.
+//     The first set of an era whose start the capture did not see can include
+//     an instrument that a change just before the window added. Its head is
+//     unverifiable, reason cold_start, when it is longer than one cycle and
+//     not longer than two (snapColdHead), and judged against two cycles after
+//     that.
 //   - the open tail: from the last periodic snapshot to the end of the window.
 //     Longer than the cycle is a violation. A publisher whose pass is longer than
 //     the whole capture never closes an interval, so without this the rule could
@@ -786,7 +791,7 @@ func (e *Engine) snapCycleJudge(pt *portTracker, st *snapCycleState, ch uint8, d
 // from the start of its clock to its first periodic snapshot. Only a head longer
 // than its limit reports. A shorter one does not show a full interval.
 func (e *Engine) snapCycleHead(st *snapCycleState, in *snapCycleInstr, ch uint8, d snapDone) {
-	start, limit, ok := e.snapCycleClock(e.curSrc, st, ch, d.instrID)
+	start, limit, cold, ok := e.snapCycleClock(e.curSrc, st, ch, d.instrID)
 	if !ok || d.ts <= start {
 		return
 	}
@@ -796,6 +801,13 @@ func (e *Engine) snapCycleHead(st *snapCycleState, in *snapCycleInstr, ch uint8,
 	}
 	rule := e.snapCycleRule()
 	in.intervals++
+	cycle := limit
+	limit, within := snapColdHead(cold, dur, limit)
+	if within {
+		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
+			snapColdHeadNote(d.instrID, dur, cycle), core.ReasonColdStart)
+		return
+	}
 	if _, reason := e.snapCycleLossIn(e.curSrc, ch, st, start, d.ts, limit, e.snapCycle(ch)); reason != "" {
 		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
 			fmt.Sprintf("instrument %d: first periodic snapshot %v after its clock started, which exceeds %v, but the snapshot port lost datagrams in that span; check the path for loss",
@@ -846,36 +858,61 @@ func (e *Engine) snapCycleSetFor(src netip.Addr, ch uint8, st *snapCycleState) (
 // instrument of that first set starts at the change (see snapCycleManifest). ok
 // is false when the instance reads no published set, or
 // the instrument is not in it.
-func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, instrID uint32) (start uint64, limit time.Duration, ok bool) {
+func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, instrID uint32) (start uint64, limit time.Duration, cold, ok bool) {
 	set, known := e.snapCycleSetFor(src, ch, st)
 	if !known {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	admitted, in := set.ids[instrID]
 	if !in {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	start, limit = e.snapClockFrom(src, st, ch, admitted)
-	return start, limit, true
+	start, limit, cold = e.snapClockFrom(src, st, ch, admitted)
+	return start, limit, cold, true
 }
 
 // snapClockFrom is snapCycleClock for an instrument that entered the set at
 // admitted (0 for the first set of the era). An era whose start the capture saw
 // (snapEraStarted) gives its first set two cycles too.
-func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (uint64, time.Duration) {
+//
+// cold is true for the first set of an era whose start the capture did not see.
+// The set can have changed just before the window opened, after the last change
+// the capture can see, and an instrument that change added is owed its first
+// snapshot only two cycles after it. So a head of that set longer than its limit
+// of one cycle, but not longer than two, is unverifiable, reason cold_start (see
+// snapColdHead). A longer one is judged against two cycles.
+func (e *Engine) snapClockFrom(src netip.Addr, st *snapCycleState, ch uint8, admitted uint64) (start uint64, limit time.Duration, cold bool) {
 	cycle := e.snapCycle(ch)
 	wStart, _ := e.snapWindow(src, ch, st)
 	switch {
 	case admitted > wStart:
-		return admitted, 2 * cycle
+		return admitted, 2 * cycle, false
 	case e.snapEraStarted(src, ch, st):
 		// The capture saw the publisher start the era. Its window starts at its
 		// first datagram of the era, which can be reference data sent before its
 		// snapshot loop starts, so its first cycle can end only after the cycle
 		// in progress.
-		return wStart, 2 * cycle
+		return wStart, 2 * cycle, false
 	}
-	return wStart, cycle
+	return wStart, cycle, true
+}
+
+// snapColdHead reads a head of d, longer than its limit, of an instrument whose
+// clock snapClockFrom returned as cold. It returns the limit to judge the head
+// against, two cycles, and whether the head is within it, which makes it
+// unverifiable, reason cold_start: the instrument can have entered the set just
+// before the window. For a clock that is not cold it returns limit unchanged.
+func snapColdHead(cold bool, d, limit time.Duration) (time.Duration, bool) {
+	if !cold {
+		return limit, false
+	}
+	return 2 * limit, d <= 2*limit
+}
+
+// snapColdHeadNote is the detail of a head that snapColdHead finds within two
+// cycles.
+func snapColdHeadNote(id uint32, d, cycle time.Duration) string {
+	return fmt.Sprintf("instrument %d: not snapshotted for %v from the start of the window, which exceeds the %v cycle but not two cycles; the capture did not see the set change that can have added it just before the window, and the publisher can take until the end of the next cycle (Session Lifecycle, item 6)", id, d, cycle)
 }
 
 // snapEraStarted reports whether the capture saw the publisher start the era of
@@ -1064,7 +1101,7 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 		}
 		return
 	}
-	start, limit := e.snapClockFrom(pt.src, st, ch, admitted)
+	start, limit, cold := e.snapClockFrom(pt.src, st, ch, admitted)
 	var d time.Duration
 	if changed > start {
 		d = time.Duration(changed - start)
@@ -1072,6 +1109,13 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 	if d <= limit {
 		e.inapplicable(rule, core.PortSnapshot, st.endSeq, ch, id,
 			fmt.Sprintf("instrument %d: left the published set %v after its clock started, before a snapshot was due", id, d))
+		return
+	}
+	headCycle := limit
+	limit, within := snapColdHead(cold, d, limit)
+	if within {
+		e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
+			snapColdHeadNote(id, d, headCycle))
 		return
 	}
 	if _, reason := e.snapCycleLossIn(pt.src, ch, st, start, changed, limit, cycle); reason != "" {
@@ -1122,7 +1166,7 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 			e.snapCycleTail(st, in, ch, id, wEnd, set, known, evicted)
 			continue
 		}
-		start, limit, ok := e.snapCycleClock(pt.src, st, ch, id)
+		start, limit, cold, ok := e.snapCycleClock(pt.src, st, ch, id)
 		if !ok {
 			continue
 		}
@@ -1130,6 +1174,8 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 		if wEnd > start {
 			d = time.Duration(wEnd - start)
 		}
+		headCycle := limit
+		judged, within := snapColdHead(cold, d, limit)
 		switch {
 		case d <= limit:
 			e.unverified(rule, core.ReasonInsufficientWindow, core.PortSnapshot, st.endSeq, ch, id,
@@ -1137,7 +1183,11 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 		case evicted:
 			e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
 				fmt.Sprintf("instrument %d: not snapshotted in %v, but the tracker was evicted with its buffer", id, d))
+		case within:
+			e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
+				snapColdHeadNote(id, d, headCycle))
 		default:
+			limit := judged
 			if _, reason := e.snapCycleLossIn(pt.src, ch, st, start, wEnd, limit, cycle); reason != "" {
 				e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, st.endSeq, ch, id,
 					fmt.Sprintf("instrument %d: in the published set and not snapshotted in %v, but the snapshot port lost datagrams in that span; check the path for loss", id, d), reason)
@@ -1260,7 +1310,7 @@ func (e *Engine) snapCycleSilent(k refdataKey, orderID, eraPos uint64, r *snapCl
 		return
 	}
 	for _, id := range slices.Sorted(maps.Keys(set.ids)) {
-		start, limit := e.snapClockFrom(k.src, st, k.ch, set.ids[id])
+		start, limit, cold := e.snapClockFrom(k.src, st, k.ch, set.ids[id])
 		var d time.Duration
 		if r.last > start {
 			d = time.Duration(r.last - start)
@@ -1268,6 +1318,13 @@ func (e *Engine) snapCycleSilent(k refdataKey, orderID, eraPos uint64, r *snapCl
 		if d <= limit {
 			e.unverified(rule, core.ReasonInsufficientWindow, core.PortSnapshot, 0, k.ch, id,
 				fmt.Sprintf("instrument %d: the snapshot port sent no datagram in %v of window, which is not longer than %v; capture a longer window to judge it", id, d, limit))
+			continue
+		}
+		headCycle := limit
+		limit, within := snapColdHead(cold, d, limit)
+		if within {
+			e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, 0, k.ch, id,
+				snapColdHeadNote(id, d, headCycle))
 			continue
 		}
 		if _, reason := e.snapCycleLossIn(k.src, k.ch, st, start, r.last, limit, cycle); reason != "" {
