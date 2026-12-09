@@ -186,6 +186,10 @@ type snapSetEra struct {
 	// change that added it. 0 marks the first set of the era: its instruments
 	// were in the set before the window opened. nil until the first freeze.
 	ids map[uint32]uint64
+	// changedUnfrozen is set when the era saw a second Valid=1 Manifest Seq
+	// before its first freeze. The first frozen set then can include
+	// instruments that the change added, and the engine cannot tell which.
+	changedUnfrozen bool
 	// seq is the latest Valid=1 Manifest Seq seen, and seqTS the Send Timestamp of
 	// its first summary: the moment the publisher announced the set change.
 	seq    uint16
@@ -838,7 +842,9 @@ func (e *Engine) snapCycleSetFor(src netip.Addr, ch uint8, st *snapCycleState) (
 // the limit of its head. An instrument of the first set of the era starts at the
 // start of the window, with one cycle. An instrument that a set change added
 // starts at the change, with two cycles (Session Lifecycle, item 6), unless the
-// window starts later. ok is false when the instance reads no published set, or
+// window starts later. When the set changed before the era's first freeze, every
+// instrument of that first set starts at the change (see snapCycleManifest). ok
+// is false when the instance reads no published set, or
 // the instrument is not in it.
 func (e *Engine) snapCycleClock(src netip.Addr, st *snapCycleState, ch uint8, instrID uint32) (start uint64, limit time.Duration, ok bool) {
 	set, known := e.snapCycleSetFor(src, ch, st)
@@ -921,6 +927,9 @@ func (e *Engine) snapCycleSummary(k refdataKey, seq uint16, sendTS uint64) {
 	}
 	s := e.snapSetEraFor(k)
 	if !s.seqSet || s.seq != seq {
+		if s.seqSet && s.ids == nil {
+			s.changedUnfrozen = true
+		}
 		s.seq, s.seqSet, s.seqTS = seq, true, sendTS
 	}
 }
@@ -991,6 +1000,13 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 		switch at, ok := s.ids[id]; {
 		case ok:
 			next[id] = at
+		case first && s.changedUnfrozen:
+			// The set changed before the capture froze it: a capture that
+			// joins a running publisher freezes only when it has every
+			// definition, about one definition cycle later. Any instrument
+			// of this set can be one the change added, so each starts at the
+			// change, with two cycles. That can only make a head longer.
+			next[id] = changed
 		case first:
 			next[id] = 0
 		default:

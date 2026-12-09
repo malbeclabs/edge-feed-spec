@@ -1365,3 +1365,52 @@ func TestGapSetMergesTheShortestStretch(t *testing.T) {
 		t.Errorf("gap 501 is %+v; want the pair with the 5-long stretch merged into one 7-long span", g)
 	}
 }
+
+// publishPartial sends one Valid=1 ManifestSummary for manifestSeq with count
+// instruments, and the definitions of ids only, so the set does not freeze.
+func (c *cycleTape) publishPartial(ts float64, manifestSeq uint16, count uint32, ids ...uint32) {
+	c.sendFrom(srcA, core.PortRefData, func(seq uint64) []byte {
+		return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(ts)).Seq(seq).
+			Msg(wire.TypeManifest, 24, manifestBody(1, manifestSeq, count)).Bytes()
+	})
+	for _, id := range ids {
+		c.sendFrom(srcA, core.PortRefData, func(seq uint64) []byte {
+			return wb.Frame(c.magic).Channel(cycleCh).ResetCount(c.reset).SendTS(secs(ts)).Seq(seq).
+				Msg(wire.TypeInstrumentDef, 130, instrDefTOBBody(id, manifestSeq)).Bytes()
+		})
+	}
+}
+
+// The capture joins a running publisher. Its set {1, 2} does not freeze before
+// the publisher adds instrument 3 at 20 s, so the first freeze is {1, 2, 3}, and
+// the engine cannot tell that 3 is new. Each instrument of that set starts at
+// the change, with two cycles (Session Lifecycle, item 6). A first snapshot of
+// 3 at 35 s, 15 s after the change, is within them. One at 45 s, 25 s after
+// it, is not.
+func TestSnapCycleSetChangeBeforeFirstFreeze(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first float64
+		viol  int
+	}{
+		{"within two cycles of the change", 35, 0},
+		{"past two cycles of the change", 45, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.publishPartial(0, 1, 2, 1)
+			for ts := 1.0; ts <= 61; ts += 5 {
+				c.snapAt(ts, 1, uint64(ts))
+				c.snapAt(ts+1, 2, uint64(ts))
+			}
+			c.publish(20, 2, 1, 2, 3)
+			for ts := tc.first; ts <= 61; ts += 8 {
+				c.snapAt(ts, 3, uint64(ts))
+			}
+			if got := countCycle(t, c.end()); got.viol != tc.viol {
+				t.Errorf("instrument 3 first snapshotted %v s after the change: %d violation(s), want %d",
+					tc.first-20, got.viol, tc.viol)
+			}
+		})
+	}
+}
