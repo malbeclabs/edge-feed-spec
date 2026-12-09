@@ -386,6 +386,7 @@ func (e *Engine) mbpObserveEra(pt *portTracker, port core.Port, ch uint8) {
 	}
 	e.mbp.leftCount[ch] = last
 	e.mbp.wipeChannel(ch)
+	e.flushMBPHeld(ch, false, "the channel entered a new era")
 	// The stragglers of an earlier era end with the era after it.
 	e.closeMBPStraggler(ch)
 	if port == core.PortSnapshot {
@@ -560,6 +561,9 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// The recovery snapshot is out of cycle: MBP.SNAP.CYCLE_PERIOD does not
 			// count it as a periodic one.
 			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m), f.Header.SendTS)
+			// A mismatch of a group that this reset precedes was compared with the
+			// ladder the reset discards.
+			e.dropMBPHeldForReset(ch, k.instrID, instrResetNewAnchorSeq(m))
 			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
 			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
 			//
@@ -1136,9 +1140,13 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
 		case len(d) > 0:
-			e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID,
-				fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
-					open.lastK, len(d), describeMBPDiff(d)))
+			// The verdict waits for the delta port to reach the Anchor Seq: see
+			// mbpHeldMismatch.
+			detail := fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
+				open.lastK, len(d), describeMBPDiff(d))
+			if !e.holdMBPMismatch(in, ch, open.key.instrID, open.anchor, seq, detail) {
+				e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID, detail)
+			}
 		default:
 			// A match settles the wait only when deltas past the baseline were
 			// replayed: then the deltas reconstruct this address's ladder. A group at

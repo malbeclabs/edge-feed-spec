@@ -732,6 +732,185 @@ func TestMBPRecoverySnapshotBeforeItsResetIsKept(t *testing.T) {
 	}
 }
 
+// A recovery group that the engine completes before it classifies its
+// InstrumentReset is not diffed against the ladder that the reset discards
+// (#152). The publisher sends the reset at mktdata 3 and then the recovery group
+// with Anchor Seq 3. The group's ladder is not the pre-reset ladder, and it is
+// conformant: the reset exists because the two differ. The group is complete when
+// the delta port is still at 2, so the diff is unverifiable/pending, not a
+// violation. After the reset the instrument starts again, and a later group
+// compares again.
+func TestMBPRecoveryGroupBeforeItsResetIsNotDiffed(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	snap := uint64(0)
+	group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		snap++
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+			snap++
+		}
+		out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+		snap++
+		return out
+	}
+	delta := func(mkSeq uint64, perSeq uint32, price, qty int64) mbpStep {
+		return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(1, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+	}
+	var steps []mbpStep
+	steps = append(steps, delta(1, 1, 100, 5))
+	steps = append(steps, group(1, 1, 1, bid(100, 5))...) // baseline
+	steps = append(steps, delta(2, 2, 101, 5))
+	steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...) // compares: pass
+	// The recovery group, complete before the engine classifies mktdata 3.
+	steps = append(steps, group(3, 3, 2, bid(200, 7))...)
+	steps = append(steps, mbpFrame(core.PortMktData, 3, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 3)))
+	// After the reset: a group becomes the baseline, a delta, and a group that
+	// compares.
+	steps = append(steps, group(3, 4, 2, bid(200, 7))...)
+	steps = append(steps, delta(4, 3, 201, 1))
+	steps = append(steps, group(4, 5, 3, bid(200, 7), bid(201, 1))...)
+
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, oracle); viol != 0 {
+		t.Errorf("recovery group completed before its reset: %d violation(s), want 0", viol)
+	}
+	if got := countByReason(fs, oracle, core.ReasonTransition); got != 1 {
+		t.Errorf("recovery group completed before its reset: %d transition, want 1", got)
+	}
+	pass := 0
+	for _, f := range fs {
+		if f.RuleID == oracle && f.Status == core.Pass {
+			pass++
+		}
+	}
+	if pass != 2 {
+		t.Errorf("%d pass(es), want 2 (one before the reset and one after it)", pass)
+	}
+}
+
+// A held mismatch is a violation when the mktdata series reaches the anchor and
+// no reset came. Here the delta port is at 2 when the group completes, the group's
+// Anchor Seq is 3, and mktdata 3 is a delta of another instrument.
+func TestMBPHeldMismatchIsAViolationAtTheAnchor(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	snap := uint64(0)
+	group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		snap++
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+			snap++
+		}
+		out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+		snap++
+		return out
+	}
+	delta := func(mkSeq uint64, instrID, perSeq uint32, price, qty int64) mbpStep {
+		return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(instrID, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+	}
+
+	t.Run("mktdata reaches the anchor", func(t *testing.T) {
+		snap = 0
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		steps = append(steps, group(1, 1, 1, bid(100, 5))...) // baseline
+		steps = append(steps, delta(2, 1, 2, 101, 5))
+		// The deltas say 5 at 101. The group says 9.
+		steps = append(steps, group(3, 2, 2, bid(100, 5), bid(101, 9))...)
+		steps = append(steps, delta(3, 2, 1, 50, 1))
+		_, fs := runMBPSteps(t, steps)
+		if viol, _ := countByStatus(t, fs, oracle); viol != 1 {
+			t.Errorf("mismatch, no reset, mktdata at the anchor later: %d violation(s), want 1", viol)
+		}
+	})
+
+	// The delta port is one datagram short of each group's anchor when the group
+	// completes, and every group is wrong. Each mismatch is decided by the next
+	// delta. The last one waits at the end of the run.
+	t.Run("delta port always one short", func(t *testing.T) {
+		snap = 0
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+		for i := uint32(2); i <= 6; i++ {
+			steps = append(steps, delta(uint64(i), 1, i, 100+int64(i), 5))
+			lv := [][3]int64{bid(100, 5)}
+			for j := uint32(2); j <= i; j++ {
+				lv = append(lv, bid(100+int64(j), 9))
+			}
+			steps = append(steps, group(uint64(i)+1, i, i, lv...)...)
+		}
+		_, fs := runMBPSteps(t, steps)
+		viol, _ := countByStatus(t, fs, oracle)
+		if pending := countByReason(fs, oracle, core.ReasonPending); viol != 4 || pending != 1 {
+			t.Errorf("5 wrong groups, delta port one short of each: %d violation(s) and %d pending, want 4 and 1", viol, pending)
+		}
+	})
+
+	// The mktdata port enters a new Reset Count before it reaches the anchor. Its
+	// Sequence Number 10 in the new era is not comparable with Anchor Seq 3 of the
+	// old era, so the mismatch is pending.
+	t.Run("new era before the anchor", func(t *testing.T) {
+		snap = 0
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+		steps = append(steps, delta(2, 1, 2, 101, 5))
+		steps = append(steps, group(3, 2, 2, bid(100, 5), bid(101, 9))...)
+		steps = append(steps, mbpFrame(core.PortMktData, 10, 0, 1, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(2, mbpClearSideBid, mbpActionNew, 1, 50, 1)))
+		_, fs := runMBPSteps(t, steps)
+		viol, _ := countByStatus(t, fs, oracle)
+		if pending := countByReason(fs, oracle, core.ReasonPending); viol != 0 || pending != 1 {
+			t.Errorf("new era before the anchor: %d violation(s) and %d pending, want 0 and 1", viol, pending)
+		}
+	})
+}
+
+// The mktdata series of an older era has not reached an Anchor Seq of the group's
+// era. The snapshot port enters the new Reset Count first. A group of the new era
+// becomes the baseline, and it sets Last Instrument Seq without a delta, so the
+// next group of the era is diffed while mktdata still holds Sequence Number 5 of
+// the old era. That number is not comparable with the new era's Anchor Seq 2.
+func TestMBPMismatchWaitsForTheMktdataOfTheGroupsEra(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	snap := map[uint8]uint64{}
+	group := func(era uint8, anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		next := func() uint64 { s := snap[era]; snap[era]++; return s }
+		out := []mbpStep{mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+		}
+		return append(out, mbpFrame(core.PortSnapshot, next(), 0, era, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+	}
+	var steps []mbpStep
+	for k := uint32(1); k <= 5; k++ {
+		steps = append(steps, mbpFrame(core.PortMktData, uint64(k), 0, 1, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(1, mbpClearSideBid, mbpActionNew, k, 100+int64(k), 5)))
+	}
+	// The new era on the snapshot port: a baseline, then a group with another
+	// ladder at the same Last Instrument Seq.
+	steps = append(steps, group(2, 1, 1, 4, bid(300, 1))...)
+	steps = append(steps, group(2, 2, 2, 4, bid(400, 1))...)
+
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, oracle); viol != 0 {
+		t.Errorf("mismatch while mktdata is in the old era: %d violation(s), want 0", viol)
+	}
+	if got := countByReason(fs, oracle, core.ReasonPending); got != 1 {
+		t.Errorf("mismatch while mktdata is in the old era: %d pending, want 1", got)
+	}
+}
+
 // An orphan level names no instrument. Reporting 0 read as "instrument 0" and
 // misattributed a real capture's burst to SOL during phoenix#163's diagnosis (#53).
 // An orphan `SnapshotEnd` beside it *does* carry the field, so the flag has to
