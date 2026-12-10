@@ -1230,7 +1230,6 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 				open.lastK, in.lastSeq))
 	default:
 		d := diffMBPLevels(in.stateAsOf(open.lastK), open.levels)
-		lost, lossReason := e.mbpLossSinceBase(ch, in.baseAnchor, open.anchor, in.baseDropped, in.baseCaptureEpoch)
 		switch {
 		case len(d) > 0 && in.replacedSrc.IsValid():
 			// A group from another address replaced the baseline, and no delta has
@@ -1239,27 +1238,32 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 			e.unverified(oracle, core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
 				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but a group from another source IP address replaced the baseline and the deltas since may be the old session's",
 					open.lastK, len(d)))
-		case len(d) > 0 && lost:
-			// **A lost market-data datagram can carry an InstrumentReset.** The
-			// reset discards the ladder and does not move the Per-Instrument Seq,
-			// so its loss leaves no gap in the instrument's series. The recovery
-			// group then differs from the ladder the engine still holds. Any
-			// market-data loss on the channel since the baseline can be that
-			// reset (#154). A match needs no such check.
-			//
-			// The reason is final. emit renames loss from the captureDirty flag,
-			// which the next datagram spends, so a drop that the recorder admitted
-			// before this group would read as the network's.
-			e.emitOwnReason(oracle, core.Unverifiable, core.PortSnapshot, seq, ch, open.key.instrID,
-				fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram between the baseline's Anchor Seq %d and the group's %d, and a lost InstrumentReset discards the ladder",
-					open.lastK, len(d), in.baseAnchor, open.anchor), lossReason)
 		case len(d) > 0:
 			// The verdict waits for the delta port to reach the Anchor Seq: see
 			// mbpHeldMismatch.
 			detail := fmt.Sprintf("at Last Instrument Seq %d the delta-reconstructed ladder differs from the snapshot in %d level(s): %s",
 				open.lastK, len(d), describeMBPDiff(d))
 			if !e.holdMBPMismatch(in, ch, open.key.instrID, open.anchor, seq, detail) {
-				e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID, detail)
+				// The mktdata series is past the anchor, so no reset can still
+				// arrive, and the verdict is final here. **A lost market-data
+				// datagram can carry an InstrumentReset.** The reset discards the
+				// ladder and does not move the Per-Instrument Seq, so its loss
+				// leaves no gap in the instrument's series (#154). A mismatch that
+				// can still wait does not check for loss: a reset that arrives
+				// late makes it a transition. drainMBPHeld checks for loss when
+				// the series reaches the anchor.
+				//
+				// The reason is final. emit renames loss from the captureDirty
+				// flag, which the next datagram spends, so a drop that the
+				// recorder admitted before this group would read as the
+				// network's.
+				if lost, lossReason := e.mbpLossSinceBase(ch, in.baseAnchor, open.anchor, in.baseDropped, in.baseCaptureEpoch); lost {
+					e.emitOwnReason(oracle, core.Unverifiable, core.PortSnapshot, seq, ch, open.key.instrID,
+						fmt.Sprintf("at Last Instrument Seq %d the ladder differs in %d level(s), but the channel lost a market-data datagram between the baseline's Anchor Seq %d and the group's %d, and a lost InstrumentReset discards the ladder",
+							open.lastK, len(d), in.baseAnchor, open.anchor), lossReason)
+				} else {
+					e.Emit(oracle, core.Violation, core.PortSnapshot, seq, ch, open.key.instrID, detail)
+				}
 			}
 		default:
 			// A match settles the wait only when deltas past the baseline were

@@ -1021,6 +1021,32 @@ func TestMBPGapCountedBeforeTheBaselineIsLoss(t *testing.T) {
 	}
 }
 
+// A loss between the anchors does not decide a mismatch that can still wait. The
+// baseline has Anchor Seq 2, and mktdata 3, a delta of another instrument, is
+// lost. The recovery group with Anchor Seq 6 completes while the delta port is at
+// 4, so the mismatch is held. Then mktdata 5 and the InstrumentReset at mktdata 6
+// arrive. The reset is late, not lost, so the reason is transition, not loss.
+func TestMBPLateResetAfterALossIsATransition(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	group, delta := mbpGroupAndDelta()
+	var steps []mbpStep
+	steps = append(steps, delta(1, 1, 1, 100, 5))
+	steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+	steps = append(steps, delta(2, 1, 2, 101, 5))
+	steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...)
+	// Mktdata 3 is lost. Mktdata 4 shows the gap.
+	steps = append(steps, delta(4, 2, 1, 50, 1))
+	steps = append(steps, group(6, 3, 2, bid(200, 7), bid(201, 3))...)
+	steps = append(steps, delta(5, 2, 2, 51, 1))
+	steps = append(steps, mbpFrame(core.PortMktData, 6, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 6)))
+	_, fs := runMBPSteps(t, steps)
+	viol, _ := countByStatus(t, fs, oracle)
+	transition, loss := countByReason(fs, oracle, core.ReasonTransition), countByReason(fs, oracle, core.ReasonLoss)
+	if viol != 0 || transition != 1 || loss != 0 {
+		t.Errorf("late reset after a loss: %d violation(s), %d transition and %d loss, want 0, 1 and 0", viol, transition, loss)
+	}
+}
+
 // A gap after the group's Anchor Seq does not excuse a mismatch. The group is the
 // ladder after every mktdata datagram at or below its anchor, so a datagram after
 // it cannot discard the ladder that the group shows. The engine classifies the
