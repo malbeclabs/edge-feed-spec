@@ -27,7 +27,8 @@ func mbpFrame(port core.Port, seq uint64, ch, reset uint8, typ, length uint8, fl
 // runMBPSteps feeds a step list through one engine and returns it with every
 // finding. Flushes at each port change for the reason `mbpTape.violated`
 // documents, and calls EndRun so end-of-observation checks run as `run.go` has
-// them run.
+// them run. A step with no datagram (mbpCaptureDrop) is the recorder admitting one
+// lost datagram at that point of arrival.
 func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	t.Helper()
 	ac := &allCapture{}
@@ -35,6 +36,10 @@ func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	var last core.Port
 	first := true
 	for _, s := range steps {
+		if s.raw == nil {
+			e.ObserveCaptureLoss(1)
+			continue
+		}
 		if !first && s.port != last {
 			e.Flush()
 		}
@@ -47,6 +52,9 @@ func runMBPSteps(t *testing.T, steps []mbpStep) (*Engine, []core.Finding) {
 	e.EndRun()
 	return e, ac.findings
 }
+
+// mbpCaptureDrop is a runMBPSteps step: the recorder admits one lost datagram.
+var mbpCaptureDrop = mbpStep{}
 
 // countByStatus tallies one rule's findings by status.
 func countByStatus(t *testing.T, fs []core.Finding, rule string) (viol, unver int) {
@@ -872,6 +880,242 @@ func TestMBPHeldMismatchIsAViolationAtTheAnchor(t *testing.T) {
 			t.Errorf("new era before the anchor: %d violation(s) and %d pending, want 0 and 1", viol, pending)
 		}
 	})
+}
+
+// A lost InstrumentReset leaves no gap in the instrument's Per-Instrument Seq. The
+// publisher sends the reset at mktdata 3 and then a recovery group with Anchor Seq
+// 3 and a new ladder. Datagram 3 is lost, and mktdata 4, a delta of another
+// instrument, shows the gap. The engine still holds the ladder from before the
+// reset, so the recovery group differs from it. The loss explains the mismatch, so
+// it is unverifiable, reason loss (#154). The group completes before the gap is
+// seen (the mismatch is held) or after it.
+func TestMBPLostResetMismatchIsLoss(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	for _, c := range []struct {
+		held, admitted, earlierDrop bool
+	}{
+		{held: true}, {held: false},
+		{held: true, admitted: true}, {held: false, admitted: true},
+		{held: true, earlierDrop: true}, {held: false, earlierDrop: true},
+	} {
+		held := c.held
+		base := uint64(0)
+		if c.earlierDrop {
+			base = 1
+		}
+		snap := uint64(0)
+		group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+			out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+				mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+			snap++
+			for _, l := range levels {
+				out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+					mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+				snap++
+			}
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+			snap++
+			return out
+		}
+		delta := func(mkSeq uint64, instrID, perSeq uint32, price, qty int64) mbpStep {
+			return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+				mbpLevelUpdate(instrID, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+		}
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+		steps = append(steps, delta(2, 1, 2, 101, 5))
+		steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...)
+		if c.earlierDrop {
+			// A drop the recorder admitted before the baseline below. It owns
+			// no loss after that baseline.
+			steps = append(steps, mbpCaptureDrop, delta(3, 1, 3, 102, 5))
+			steps = append(steps, group(3, 3, 3, bid(100, 5), bid(101, 5), bid(102, 5))...)
+		}
+		if c.admitted {
+			// The recorder admits that it did not write mktdata 3, the reset.
+			// The recovery group has more than one datagram, and the first of
+			// them spends the snapshot port's capture-loss flag.
+			steps = append(steps, mbpCaptureDrop)
+		}
+		other := delta(4+base, 2, 1, 50, 1)
+		recovery := group(3+base, 3+uint32(base), 2+uint32(base), bid(200, 7), bid(201, 3))
+		if held {
+			steps = append(steps, recovery...)
+			steps = append(steps, other)
+		} else {
+			steps = append(steps, other)
+			steps = append(steps, recovery...)
+		}
+		_, fs := runMBPSteps(t, steps)
+		viol, _ := countByStatus(t, fs, oracle)
+		want, other2 := core.ReasonLoss, core.ReasonCaptureLoss
+		if c.admitted {
+			want, other2 = other2, want
+		}
+		if got, wrong := countByReason(fs, oracle, want), countByReason(fs, oracle, other2); viol != 0 || got != 1 || wrong != 0 {
+			t.Errorf("held=%v admitted=%v earlier drop=%v: lost reset, conformant recovery group: %d violation(s), %d %s and %d %s, want 0, 1 and 0",
+				held, c.admitted, c.earlierDrop, viol, got, want, wrong, other2)
+		}
+	}
+}
+
+// mbpGroupAndDelta returns step builders for one channel: group sends a snapshot
+// group on the snapshot port, and delta sends one LevelUpdate on mktdata.
+func mbpGroupAndDelta() (group func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep, delta func(mkSeq uint64, instrID, perSeq uint32, price, qty int64) mbpStep) {
+	snap := uint64(0)
+	group = func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+		out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+			mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+		snap++
+		for _, l := range levels {
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+				mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+			snap++
+		}
+		out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+		snap++
+		return out
+	}
+	delta = func(mkSeq uint64, instrID, perSeq uint32, price, qty int64) mbpStep {
+		return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+			mbpLevelUpdate(instrID, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+	}
+	return group, delta
+}
+
+// The mktdata port drains ahead of the snapshot port. The publisher sends a
+// reset at mktdata 3, which is lost. The engine classifies mktdata 4 and counts
+// the gap before it completes the periodic group with Anchor Seq 2. That group
+// becomes the baseline. The recovery group with Anchor Seq 5 then differs from
+// it. Mktdata 3 is after the baseline's anchor and at or below the group's, so it
+// can be the reset, and the mismatch is unverifiable, reason loss. The engine
+// counted the gap before it adopted the baseline, so a mark of the loss counter
+// at adoption does not show it. The group completes before mktdata 5 (the
+// mismatch is held) or after it.
+func TestMBPGapCountedBeforeTheBaselineIsLoss(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	for _, held := range []bool{true, false} {
+		group, delta := mbpGroupAndDelta()
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+		steps = append(steps, delta(2, 1, 2, 101, 5))
+		// Mktdata 3, the reset, is lost. Mktdata 4 shows the gap.
+		steps = append(steps, delta(4, 2, 1, 50, 1))
+		steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...)
+		recovery := group(5, 3, 2, bid(200, 7), bid(201, 3))
+		next := delta(5, 2, 2, 51, 1)
+		if held {
+			steps = append(steps, recovery...)
+			steps = append(steps, next)
+		} else {
+			steps = append(steps, next)
+			steps = append(steps, recovery...)
+		}
+		_, fs := runMBPSteps(t, steps)
+		viol, _ := countByStatus(t, fs, oracle)
+		if loss := countByReason(fs, oracle, core.ReasonLoss); viol != 0 || loss != 1 {
+			t.Errorf("held=%v: gap counted before the baseline, conformant recovery group: %d violation(s) and %d loss, want 0 and 1", held, viol, loss)
+		}
+	}
+}
+
+// A loss between the anchors does not decide a mismatch that can still wait. The
+// baseline has Anchor Seq 2, and mktdata 3, a delta of another instrument, is
+// lost. The recovery group with Anchor Seq 6 completes while the delta port is at
+// 4, so the mismatch is held. Then mktdata 5 and the InstrumentReset at mktdata 6
+// arrive. The reset is late, not lost, so the reason is transition, not loss.
+func TestMBPLateResetAfterALossIsATransition(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	group, delta := mbpGroupAndDelta()
+	var steps []mbpStep
+	steps = append(steps, delta(1, 1, 1, 100, 5))
+	steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+	steps = append(steps, delta(2, 1, 2, 101, 5))
+	steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 5))...)
+	// Mktdata 3 is lost. Mktdata 4 shows the gap.
+	steps = append(steps, delta(4, 2, 1, 50, 1))
+	steps = append(steps, group(6, 3, 2, bid(200, 7), bid(201, 3))...)
+	steps = append(steps, delta(5, 2, 2, 51, 1))
+	steps = append(steps, mbpFrame(core.PortMktData, 6, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 6)))
+	_, fs := runMBPSteps(t, steps)
+	viol, _ := countByStatus(t, fs, oracle)
+	transition, loss := countByReason(fs, oracle, core.ReasonTransition), countByReason(fs, oracle, core.ReasonLoss)
+	if viol != 0 || transition != 1 || loss != 0 {
+		t.Errorf("late reset after a loss: %d violation(s), %d transition and %d loss, want 0, 1 and 0", viol, transition, loss)
+	}
+}
+
+// A gap after the group's Anchor Seq does not excuse a mismatch. The group is the
+// ladder after every mktdata datagram at or below its anchor, so a datagram after
+// it cannot discard the ladder that the group shows. The engine classifies the
+// gap before it completes the wrong group. The mismatch cannot wait here: the
+// instrument's delta at its Last Instrument Seq is mktdata 2, its anchor, so the
+// series is at the anchor before the group can compare.
+func TestMBPGapAfterTheGroupsAnchorDoesNotExcuseAMismatch(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	group, delta := mbpGroupAndDelta()
+	var steps []mbpStep
+	steps = append(steps, delta(1, 1, 1, 100, 5))
+	steps = append(steps, group(1, 1, 1, bid(100, 5))...)
+	steps = append(steps, delta(2, 1, 2, 101, 5))
+	// Mktdata 3 is lost. Mktdata 4 shows the gap.
+	steps = append(steps, delta(4, 2, 1, 50, 1))
+	// The deltas say 5 at 101. The group says 9.
+	steps = append(steps, group(2, 2, 2, bid(100, 5), bid(101, 9))...)
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, oracle); viol != 1 {
+		t.Errorf("gap after the group's anchor, then a mismatch: %d violation(s), want 1", viol)
+	}
+}
+
+// A market-data loss before the baseline does not excuse a later mismatch. The
+// baseline is adopted after the gap, so the ladder it starts is complete. The
+// mismatch is a violation, whether the delta port reaches the anchor before the
+// group completes or after it.
+func TestMBPLossBeforeTheBaselineDoesNotExcuseAMismatch(t *testing.T) {
+	const oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	for _, held := range []bool{true, false} {
+		snap := uint64(0)
+		group := func(anchor uint64, snapID, lastK uint32, levels ...[3]int64) []mbpStep {
+			out := []mbpStep{mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotBegin, 40, 1,
+				mbpSnapBegin(1, anchor, uint32(len(levels)), snapID, lastK, 0))}
+			snap++
+			for _, l := range levels {
+				out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotLevel, 32, 1,
+					mbpSnapLevel(snapID, l[0], uint64(l[1]), uint8(l[2]))))
+				snap++
+			}
+			out = append(out, mbpFrame(core.PortSnapshot, snap, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, anchor, snapID)))
+			snap++
+			return out
+		}
+		delta := func(mkSeq uint64, instrID, perSeq uint32, price, qty int64) mbpStep {
+			return mbpFrame(core.PortMktData, mkSeq, 0, 0, wire.TypeLevelUpdate, 48, 0,
+				mbpLevelUpdate(instrID, mbpClearSideBid, mbpActionNew, perSeq, price, uint64(qty)))
+		}
+		var steps []mbpStep
+		steps = append(steps, delta(1, 1, 1, 100, 5))
+		// mktdata 2 is lost; mktdata 3, a delta of another instrument, shows it.
+		steps = append(steps, delta(3, 2, 1, 50, 1))
+		steps = append(steps, group(3, 1, 1, bid(100, 5))...) // baseline after the gap
+		steps = append(steps, delta(4, 1, 2, 101, 5))
+		// The deltas say 5 at 101. The group says 9.
+		wrong := group(5, 2, 2, bid(100, 5), bid(101, 9))
+		next := delta(5, 2, 2, 51, 1)
+		if held {
+			steps = append(steps, wrong...)
+			steps = append(steps, next)
+		} else {
+			steps = append(steps, next)
+			steps = append(steps, wrong...)
+		}
+		_, fs := runMBPSteps(t, steps)
+		if viol, _ := countByStatus(t, fs, oracle); viol != 1 {
+			t.Errorf("held=%v: loss before the baseline, then a mismatch: %d violation(s), want 1", held, viol)
+		}
+	}
 }
 
 // The mktdata series of an older era has not reached an Anchor Seq of the group's
