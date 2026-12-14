@@ -40,7 +40,7 @@ The current state of every feed:
 | [Perp Stats](./perp-stats/spec.md) | `0x4450` | `3` | 3.1.0 |
 | [Reference Data Distribution](./reference-data/spec.md) | *(host feed's)* | *(host feed's)* | 1.1.1 |
 | [Source ID Registry](./sources/spec.md) | *(none)* | *(none)* | 1.9.0 |
-| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.5.0 |
+| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.6.0 |
 
 Midpoint went from `1.1.0` to `3.0.0` when it adopted the shared 130-byte `InstrumentDefinition`. It has no `2.x` release. The byte equals the spec `MAJOR`, so the values need not be consecutive.
 
