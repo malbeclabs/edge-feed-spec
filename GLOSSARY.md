@@ -4,7 +4,7 @@ Canonical vocabulary for DoubleZero Edge market data.
 
 Use these words with these meanings in specs, docs, plans, comments, identifiers, CLI flags, config keys, metric names, and log fields. If a word you want is listed under [Banned](#banned-words), use the replacement.
 
-This document specifies version **1.5.0**: the terms defined below, the banned words, and their documented exceptions. See [Versioning](#versioning) for what a level means and what has changed.
+This document specifies version **1.6.0**: the terms defined below, the banned words, and their documented exceptions. See [Versioning](#versioning) for what a level means and what has changed.
 
 ## Precedence
 
@@ -57,6 +57,7 @@ Prefer `datagram` over `frame` or `packet` for our own traffic. A frame is a lay
 | **Era** | The span between two `Reset Count` values. | An epoch |
 | **Snapshot** | A moment-in-time copy of the order book, published on the `snapshot` port. | A blockchain state dump |
 | **Delta** | An incremental book-mutating message on `mktdata`. | |
+| **Queue position** | The place of a resting order among the orders of one side and one price, in the sequence that the matching engine fills them. | `Enter Timestamp`, a price level's rank |
 
 Two pairs, one per layer, and both are correct. From the network's point of view a publisher is a **transmitter** (or **sender**) and a subscriber is a **receiver**: use those for the act of moving datagrams. For the roles themselves use **publisher** and **subscriber**.
 
@@ -142,6 +143,8 @@ This glossary is versioned so that a spec, a repository, or a conformance pass c
 A `MAJOR` release is the expensive one, because prose, identifiers, and config keys across several repositories were written against the older ruling and each has to be revisited. Prefer recording an exception over redefining a term.
 
 ### Changes
+
+**1.6.0** — defined **Queue position**, the term that the market-by-order Queue Position rules use. New term only: no existing term or ban changes.
 
 **1.5.0** — recorded the Source ID Registry's exception for a second interface: an engine read through a second interface that differs in the fields a subscriber orders or deduplicates messages on holds a second ID. The **Source ID** and **Matching engine** definitions are unchanged.
 
