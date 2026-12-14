@@ -519,7 +519,7 @@ The quantity of a resting order decreased, and no trade occurred. Examples: a us
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                       Instrument ID (u32)                     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         Source ID (u16)       |           Reserved            |
+|         Source ID (u16)       | Reduce Flags  |   Reserved    |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                     Per-Instrument Seq (u32)                  |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -539,15 +539,23 @@ The quantity of a resting order decreased, and no trade occurred. Examples: a us
 | 0  | Header | 4B | Type=`0x15`, Length=40 |
 | 4  | Instrument ID | `u32` | |
 | 8  | Source ID | `u16` | |
-| 10 | Reserved | 2B | Publishers MUST set to 0; receivers MUST ignore |
+| 10 | Reduce Flags | `u8` | See Reduce Flags table. |
+| 11 | Reserved | `u8` | Publishers MUST set to 0; receivers MUST ignore |
 | 12 | Per-Instrument Seq | `u32` | See [Per-Instrument Delta Sequence](#per-instrument-delta-sequence). |
 | 16 | Order ID | `u64` | Identifies the resting order |
 | 24 | Timestamp | `ts_ns` | Venue time of the decrease |
 | 32 | New Quantity | `qty` | Remaining quantity of the order after the decrease. Uses the instrument's Qty Exponent. |
 
-Subscribers maintaining book state MUST set the resting order's remaining quantity to `New Quantity`. The order keeps its queue position. A subscriber MAY receive `OrderReduce` for an Order ID it does not have in its book, or with a `New Quantity` that is not less than the order's remaining quantity (e.g., after a per-instrument gap, before recovery). Such messages SHOULD be discarded silently.
+#### Reduce Flags
 
-`OrderReduce` is for a decrease that keeps the queue position. A decrease that loses the queue position is sent as `OrderCancel` and then `OrderAdd`, as [Queue Position](#queue-position) rule 3 says. A publisher that knows that a decrease keeps the queue position and has no trade SHOULD send it as `OrderReduce`. A publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute`, and MUST state this in its feed documentation.
+| Bit | Name | Meaning |
+|-----|------|---------|
+| 0 | position-lost | The matching engine moved the order to the back of the queue at its price |
+| 1–7 | reserved | Publishers MUST set to 0; receivers MUST ignore |
+
+Subscribers maintaining book state MUST set the resting order's remaining quantity to `New Quantity`. If `Reduce Flags` bit 0 is clear, the order keeps its queue position. If bit 0 is set, a subscriber that keeps queue position moves the order to the back of the queue at its price. A subscriber MAY receive `OrderReduce` for an Order ID it does not have in its book, or with a `New Quantity` that is not less than the order's remaining quantity (e.g., after a per-instrument gap, before recovery). Such messages SHOULD be discarded silently.
+
+A publisher that knows that a decrease has no trade SHOULD send it as `OrderReduce`. It MUST set `Reduce Flags` bit 0 when the matching engine moves the order to the back of the queue, and MUST clear it when the order keeps its position. A publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute`, and MUST state this in its feed documentation. That `OrderExecute` carries `Trade ID` = `0` and `Aggressor Side` = `0` (Unknown), so a subscriber can keep it out of trade statistics.
 
 A decoder built to a version before 3.6.0 skips `0x15`, as unknown types are skipped. The next delta of the instrument then has a `Per-Instrument Seq` gap, and the decoder loses that instrument's book until it recovers from a snapshot. A publisher SHOULD NOT send `OrderReduce` until its subscribers' decoders implement 3.6.0.
 
@@ -786,7 +794,7 @@ A publisher that makes the declaration MUST:
 
 1. In each snapshot group, send the `SnapshotOrder` messages of one side and one price in queue position. The order at the front of the queue goes first. The sequence of the `SnapshotOrder` messages is the `snapshot`-port `Sequence Number` of their frames, then their position in the frame.
 2. Give the `OrderAdd` messages of one instrument their `Per-Instrument Seq` values in the sequence that the orders go to the back of the queue. Each `OrderAdd` puts its order at the back of the queue at its price.
-3. Keep the queue position of an order until the order leaves the book. An `OrderExecute` that leaves quantity does not change the position, and an `OrderReduce` does not change it. When the matching engine changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
+3. Keep the queue position of an order until the order leaves the book. An `OrderExecute` that leaves quantity does not change the position, and an `OrderReduce` with `Reduce Flags` bit 0 clear does not change it. An `OrderReduce` with bit 0 set moves the order to the back of the queue at its price. When the matching engine changes an order in another way so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
 
 On a feed with the declaration, the sequence of the messages gives the queue position. `Enter Timestamp` does not change it. On a feed without the declaration, the sequence of the messages does not give the queue position of two orders with the same side, price and `Enter Timestamp`.
 
@@ -867,7 +875,7 @@ Future `3.x` versions of this specification MAY, without a Schema Version bump:
 - Append new fields to existing messages (old decoders ignore trailing bytes within the declared Message Length).
 - Define new message types in currently-reserved type ID ranges (old decoders skip unknown types using the Message Length field).
 - Define new values for enumerated fields such as Cancel Reason, Reset Reason, Order Flags, and Exec Flags. Decoders MUST accept any `u8` value.
-- Introduce an optional `OrderModify` message type for venues with true in-place modification semantics.
+- Introduce an optional `OrderModify` message type for venues with true in-place modification semantics, for a change of price or an increase in quantity. `OrderReduce` covers a decrease.
 - Promote `Trade` to a shared cross-spec supplement. This is editorial if the layout is unchanged, but requires a coordinated release of this spec and the top-of-book feed.
 - Widen the allowed values of a `char[N]` field, where every ASCII value keeps its meaning (decoders MUST accept bytes above `0x7F`).
 
@@ -879,7 +887,7 @@ A subscriber MUST reject a frame whose Schema Version it does not implement rath
 
 ### Changes
 
-**3.6.0** — added `0x15` [OrderReduce](#0x15-orderreduce-40-bytes): a decrease in the quantity of a resting order that keeps its queue position, with no trade. A publisher that knows that a decrease keeps the queue position and has no trade SHOULD send `OrderReduce` and not `OrderExecute`. A publisher that cannot tell the two apart MAY send `OrderExecute` and MUST state this in its feed documentation. A subscriber that maintains book state MUST apply `OrderReduce`. A new message type in the reserved range, under the forward-compatibility rules above. A decoder built to an earlier version skips it, then sees a `Per-Instrument Seq` gap and loses the instrument's book until a snapshot, so a publisher SHOULD NOT send it until its subscribers' decoders implement 3.6.0. No other message changes. Schema Version remains `3`.
+**3.6.0** — added `0x15` [OrderReduce](#0x15-orderreduce-40-bytes): a decrease in the quantity of a resting order with no trade. `Reduce Flags` bit 0 (position-lost) tells whether the matching engine moved the order to the back of the queue. A publisher that knows that a decrease has no trade SHOULD send `OrderReduce` and not `OrderExecute`. A publisher that cannot tell the two apart MAY send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and MUST state this in its feed documentation. A subscriber that maintains book state MUST apply `OrderReduce`. Queue Position rule 3 covers `OrderReduce`. A new message type in the reserved range, under the forward-compatibility rules above. A decoder built to an earlier version skips it, then sees a `Per-Instrument Seq` gap and loses the instrument's book until a snapshot, so a publisher SHOULD NOT send it until its subscribers' decoders implement 3.6.0. No other message changes. Schema Version remains `3`.
 
 **3.5.0** — added [Queue Position](#queue-position). A publisher MAY declare, for each `(channel, Source ID)`, that its feed carries queue position, and MUST NOT make the declaration unless its messages give the queue position of every order. A publisher that makes the declaration MUST send `SnapshotOrder` messages in queue position, MUST give `OrderAdd` messages their `Per-Instrument Seq` values in the sequence that the orders go to the back of the queue, and MUST keep an order's position until the order leaves the book. On a feed with the declaration, the sequence of the messages gives the queue position and `Enter Timestamp` does not change it. On a feed without it, the sequence of the messages does not give the queue position of tied orders. No wire-layout change. No requirement changes for a publisher that does not make the declaration. Schema Version remains `3`.
 
