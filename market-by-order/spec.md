@@ -4,7 +4,7 @@ The DoubleZero Market-by-Order Feed is a wire format for market-by-order (MBO) b
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed and the DoubleZero Midpoint Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades and the midpoint feed carries a single derived price per instrument, this feed carries the full resting-order population of each instrument, plus a continuous in-band snapshot mechanism that lets subscribers bootstrap and recover from packet loss over multicast alone.
 
-This document specifies version **3.4.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
+This document specifies version **3.5.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
 
 ---
 
@@ -330,7 +330,7 @@ A new resting order entered the book.
 | 11 | Order Flags | `u8` | See Order Flags table. |
 | 12 | Per-Instrument Seq | `u32` | See [Per-Instrument Delta Sequence](#per-instrument-delta-sequence). |
 | 16 | Order ID | `u64` | Venue-assigned order identifier. MUST be unique per `(channel_id, instrument_id)` within the current `Reset Count` era. |
-| 24 | Enter Timestamp | `ts_ns` | Venue time when the order entered the book. Subscribers MAY use this for queue-position modelling. |
+| 24 | Enter Timestamp | `ts_ns` | Venue time when the order entered the book. Subscribers MAY use this for queue-position modelling. It does not order two orders with the same side, price and Enter Timestamp. See [Queue Position](#queue-position). |
 | 32 | Price | `price` | Order price. Uses instrument's Price Exponent. |
 | 40 | Quantity | `qty` | Resting quantity at entry. For non-IOC/FOK orders this equals the original submitted quantity. For orders that partially-filled on entry and rested the remainder, this is the remainder (the fills are reported via `OrderExecute` with the same `Order ID`). |
 | 48 | Reserved | 4B | Padding to 52 bytes. |
@@ -538,7 +538,7 @@ One resting order in a snapshot. The Instrument ID is implied by the containing 
 | 16 | Side | `u8` | `0`=Bid, `1`=Ask |
 | 17 | Order Flags | `u8` | Same semantics as `OrderAdd`'s Order Flags field |
 | 18 | Reserved | 2B | Padding |
-| 20 | Enter Timestamp | `ts_ns` | Venue time when the order entered the book |
+| 20 | Enter Timestamp | `ts_ns` | Venue time when the order entered the book. See [Queue Position](#queue-position). |
 | 28 | Price | `price` | |
 | 36 | Quantity | `qty` | Remaining quantity at capture |
 
@@ -727,6 +727,20 @@ A publisher operating the `snapshot` port MUST:
 
 The snapshot cycle period is not advertised in-band in this version of the spec. Subscribers MUST NOT assume a specific cycle period; worst-case gap recovery time is whatever the deployment operates at.
 
+### Queue Position
+
+`Enter Timestamp` does not give the queue position of two orders that have the same side, price and `Enter Timestamp`. At a venue that matches in blocks, every order that one block adds at one price has the same `Enter Timestamp`.
+
+A publisher MAY declare that its feed carries queue position. The publisher states the declaration in its feed documentation. A publisher that does not know its venue's queue position MUST NOT make the declaration.
+
+A publisher that makes the declaration MUST:
+
+1. In each snapshot group, send the `SnapshotOrder` messages of one side and one price in queue position. The order at the front of the queue goes first.
+2. Give the `OrderAdd` messages of one instrument their `Per-Instrument Seq` values in the sequence that the venue added the orders. A new order goes to the back of the queue at its price.
+3. Keep the queue position of an order until its `OrderCancel`. An `OrderExecute` that leaves quantity does not change the position. When the venue changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
+
+A subscriber of a feed with the declaration MAY get queue position from the sequence of these messages. A subscriber of a feed without the declaration MUST NOT get the queue position of two orders with the same side, price and `Enter Timestamp` from the sequence of the messages.
+
 ### Inconsistency Detection and Per-Instrument Reset
 
 If the publisher detects that its internal book state has diverged from the upstream source for one or more instruments, it MUST:
@@ -796,7 +810,7 @@ The format is fixed-size and binary; parsing requires no allocation, no string h
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.4.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.5.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -814,6 +828,8 @@ Existing field layouts and semantics will not change within the `3.x` line. The 
 A subscriber MUST reject a frame whose Schema Version it does not implement rather than attempt a best-effort parse.
 
 ### Changes
+
+**3.5.0** — added [Queue Position](#queue-position). A publisher MAY declare that its feed carries queue position. A publisher that makes the declaration MUST send `SnapshotOrder` messages in queue position, MUST give `OrderAdd` messages their `Per-Instrument Seq` values in the sequence that the venue added the orders, and MUST keep an order's position until its `OrderCancel`. A subscriber of a feed without the declaration MUST NOT order two orders with the same side, price and `Enter Timestamp` by the sequence of the messages. No wire-layout change. No requirement changes for a publisher that does not make the declaration. Schema Version remains `3`.
 
 **3.4.0** — added Asset Class value `6` (Dated Future) to the value table, as top-of-book defines it. The top-of-book publisher rules for `Expiry` and `Settle Type` apply. Additive: receivers already MUST accept any `u8` and treat unknown values as `0`. No wire-layout change; Schema Version remains `3`. Also in this release: `char[N]` is UTF-8 text in place of ASCII, under the new [Text fields](#text-fields) rules. Every ASCII value stays valid. A publisher MUST write valid UTF-8, MUST truncate at a code point boundary and MUST NOT write `0x00` inside the text, and SHOULD write NFC. A decoder MUST accept bytes above `0x7F` and MUST NOT discard a message over invalid UTF-8. This is additive: it adds allowed values, and no field moves or changes size or meaning. A decoder that rejected bytes above `0x7F` must now accept them.
 
