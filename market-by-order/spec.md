@@ -4,7 +4,7 @@ The DoubleZero Market-by-Order Feed is a wire format for market-by-order (MBO) b
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed and the DoubleZero Midpoint Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades and the midpoint feed carries a single derived price per instrument, this feed carries the full resting-order population of each instrument, plus a continuous in-band snapshot mechanism that lets subscribers bootstrap and recover from packet loss over multicast alone.
 
-This document specifies version **3.5.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
+This document specifies version **3.6.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
 
 ---
 
@@ -60,7 +60,7 @@ Each channel is delivered to **one multicast group on three destination ports**,
 
 | Port | Carries |
 |------|---------|
-| mktdata | `OrderAdd`, `OrderCancel`, `OrderExecute`, `Trade`, `BatchBoundary`, `InstrumentReset`, `Heartbeat`, `EndOfSession` |
+| mktdata | `OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce`, `Trade`, `BatchBoundary`, `InstrumentReset`, `Heartbeat`, `EndOfSession` |
 | refdata | `InstrumentDefinition`, `ManifestSummary` |
 | snapshot | `SnapshotBegin`, `SnapshotOrder`, `SnapshotEnd` |
 
@@ -167,6 +167,7 @@ Sharding the published instrument set across multiple publishers — each on its
 | `0x12` | OrderExecute | 56 | mktdata | A resting order was hit (partially or fully) by an aggressor. |
 | `0x13` | BatchBoundary | 16 | mktdata | Optional atomic-batch delimiter. |
 | `0x14` | InstrumentReset | 28 | mktdata | Per-instrument surgical resync signal. |
+| `0x15` | OrderReduce | 40 | mktdata | The quantity of a resting order decreased with no trade. |
 | `0x20` | SnapshotBegin | 36 | snapshot | Start of a per-instrument snapshot group. |
 | `0x21` | SnapshotOrder | 44 | snapshot | One resting order in a snapshot. |
 | `0x22` | SnapshotEnd | 20 | snapshot | End of a per-instrument snapshot group. |
@@ -402,7 +403,7 @@ Publishers SHOULD use the most accurate value available; receivers MUST accept a
 
 ### 0x12 OrderExecute (56 bytes)
 
-A single resting order was hit (partially or fully) by an aggressor. For a trade that hits N resting orders, the publisher emits N `OrderExecute` messages, all sharing the same `Trade ID`. A venue-level `Trade` summary MAY accompany them.
+A single resting order was hit (partially or fully) by an aggressor. A decrease in quantity with no trade is an `OrderReduce`, not an `OrderExecute`. For a trade that hits N resting orders, the publisher emits N `OrderExecute` messages, all sharing the same `Trade ID`. A venue-level `Trade` summary MAY accompany them.
 
 ```
  0                   1                   2                   3
@@ -506,6 +507,50 @@ Publisher signal that one instrument's on-wire state is being discarded and re-b
 
 Publishers SHOULD use the most accurate value available; receivers MUST accept any `u8` value.
 
+### 0x15 OrderReduce (40 bytes)
+
+The quantity of a resting order decreased, and no trade occurred. Examples: a user decreased the order's size, or the venue decreased a reduce-only order to fit the position.
+
+```
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  Type (0x15)  |  Length (40)  |            Flags              |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Instrument ID (u32)                     |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|         Source ID (u16)       |           Reserved            |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                     Per-Instrument Seq (u32)                  |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Order ID (u64)                          |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      Timestamp (ts_ns)                        |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                    New Quantity (qty)                         |
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+| Offset | Field | Type | Description |
+|--------|-------|------|-------------|
+| 0  | Header | 4B | Type=`0x15`, Length=40 |
+| 4  | Instrument ID | `u32` | |
+| 8  | Source ID | `u16` | |
+| 10 | Reserved | 2B | Publishers MUST set to 0; receivers MUST ignore |
+| 12 | Per-Instrument Seq | `u32` | See [Per-Instrument Delta Sequence](#per-instrument-delta-sequence). |
+| 16 | Order ID | `u64` | Identifies the resting order |
+| 24 | Timestamp | `ts_ns` | Venue time of the decrease |
+| 32 | New Quantity | `qty` | Remaining quantity of the order after the decrease. Uses the instrument's Qty Exponent. |
+
+Subscribers maintaining book state MUST set the resting order's remaining quantity to `New Quantity`. The order keeps its place in the book.
+
+A publisher that knows that a decrease has no trade MUST send it as `OrderReduce`. A publisher that cannot tell a decrease with no trade from a fill sends `OrderExecute`, and states this in its feed documentation.
+
+`New Quantity` MUST be greater than zero and less than the order's remaining quantity before the decrease. A decrease to zero is an `OrderCancel`. An increase in quantity is not an `OrderReduce`: the publisher sends `OrderCancel` and then `OrderAdd`.
+
 ### 0x20 SnapshotBegin (36 bytes)
 
 Opens a per-instrument snapshot group on the `snapshot` port.
@@ -517,7 +562,7 @@ Opens a per-instrument snapshot group on the `snapshot` port.
 | 8  | Anchor Seq | `u64` | The `mktdata`-port `Sequence Number` at the moment the publisher captured the book state for this snapshot. See [Snapshot Anchor Seq](#snapshot-anchor-seq) for the precise semantics. |
 | 16 | Total Orders | `u32` | Number of `SnapshotOrder` messages that will follow before the matching `SnapshotEnd`. MAY be `0` for an instrument with no resting orders at capture time. |
 | 20 | Snapshot ID | `u32` | Monotonically increasing per `(channel_id, instrument_id)` within the current `Reset Count` era, **and per channel instance** ([Redundant Channel Instances](#redundant-channel-instances)). Identifies this snapshot instance, so that subscribers can associate `SnapshotOrder` messages with the correct `SnapshotBegin` and detect stale or out-of-order snapshot fragments. |
-| 24 | Last Instrument Seq | `u32` | The `Per-Instrument Seq` of the last `OrderAdd`/`OrderCancel`/`OrderExecute` that was applied to this instrument at or before `Anchor Seq`. Subscribers MUST initialise their `last_applied_instrument_seq` tracker to this value after applying the snapshot. `0` if no deltas have been applied for this instrument in the current `Reset Count` era. |
+| 24 | Last Instrument Seq | `u32` | The `Per-Instrument Seq` of the last `OrderAdd`/`OrderCancel`/`OrderExecute`/`OrderReduce` that was applied to this instrument at or before `Anchor Seq`. Subscribers MUST initialise their `last_applied_instrument_seq` tracker to this value after applying the snapshot. `0` if no deltas have been applied for this instrument in the current `Reset Count` era. |
 | 28 | Timestamp | `ts_ns` | Publisher wall-clock at capture. |
 
 Publishers MUST NOT interleave two snapshot groups for different instruments **within a channel**. A `SnapshotBegin` for instrument A is always followed by exactly `Total Orders` `SnapshotOrder` messages for A and then a `SnapshotEnd` for A, before any `SnapshotBegin` for a different instrument on that channel.
@@ -571,7 +616,7 @@ Each of the three ports — `mktdata`, `refdata`, `snapshot` — carries its own
 
 ### Per-Instrument Delta Sequence
 
-`OrderAdd`, `OrderCancel`, and `OrderExecute` each carry a `u32` `Per-Instrument Seq`, monotonically increasing per `(channel_id, instrument_id)` within the current `Reset Count` era, and per channel instance where more than one serves the channel ([Redundant Channel Instances](#redundant-channel-instances)). The first delta for an instrument after a channel reset carries `Per-Instrument Seq = 1`; each subsequent delta for that instrument increments by exactly 1.
+`OrderAdd`, `OrderCancel`, `OrderExecute`, and `OrderReduce` each carry a `u32` `Per-Instrument Seq`, monotonically increasing per `(channel_id, instrument_id)` within the current `Reset Count` era, and per channel instance where more than one serves the channel ([Redundant Channel Instances](#redundant-channel-instances)). The first delta for an instrument after a channel reset carries `Per-Instrument Seq = 1`; each subsequent delta for that instrument increments by exactly 1.
 
 **The `Per-Instrument Seq` MUST NOT be reset at snapshot boundaries.** It restarts at 1 only on `Reset Count` change. Publishers MUST emit per-instrument sequence numbers densely — no skips — so that subscribers can detect gaps unambiguously.
 
@@ -633,7 +678,7 @@ A subscriber bootstrapping from scratch MUST:
 
 1. Bind all three ports. On the first frame received from any port, record `reset_count` from the frame header and initialise the per-port `seq_last` trackers.
 2. Build reference-data state per the [Reference Data Distribution supplement](../reference-data/spec.md). As each `InstrumentDefinition` arrives under the current `Manifest Seq`, the corresponding `instrument_state` moves from `awaiting-refdata` to `awaiting-snapshot`. Instruments not yet in the manifest are ignored.
-3. Buffer every `mktdata` delta message (`OrderAdd`, `OrderCancel`, `OrderExecute`, `InstrumentReset`) tagged with its frame `mktdata_seq`. Discard deltas for instruments not present in the current manifest.
+3. Buffer every `mktdata` delta message (`OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce`, `InstrumentReset`) tagged with its frame `mktdata_seq`. Discard deltas for instruments not present in the current manifest.
 4. On receipt of `SnapshotBegin(I, anchor_seq=S, snapshot_id=N, total_orders=T, last_instrument_seq=K)`:
    - If `I.status == "ready"`, see [Snapshot while ready](#snapshot-while-ready); the rest of step 4 does not apply.
    - Otherwise (`I` is `awaiting-snapshot`, `gap`, or `building-snapshot`):
@@ -703,7 +748,7 @@ Handled per the [Reference Data Distribution supplement](../reference-data/spec.
 
 A publisher operating the `mktdata` port MUST:
 
-1. Emit every book-affecting event as one of `OrderAdd`, `OrderCancel`, or `OrderExecute`.
+1. Emit every book-affecting event as one of `OrderAdd`, `OrderCancel`, `OrderExecute`, or `OrderReduce`.
 2. On each such message for instrument `I`, set `Per-Instrument Seq` to exactly one greater than the last `Per-Instrument Seq` emitted for `I` in the current `Reset Count` era. `Per-Instrument Seq` starts at 1 after each `Reset Count` change and is NOT reset at snapshot boundaries.
 3. Pack multiple messages into a single frame where the total does not exceed the MTU.
 4. Emit `Heartbeat` every N seconds when the `mktdata` path is otherwise idle, where N is operator-defined (recommended 1 s).
@@ -737,7 +782,7 @@ A publisher that makes the declaration MUST:
 
 1. In each snapshot group, send the `SnapshotOrder` messages of one side and one price in queue position. The order at the front of the queue goes first.
 2. Give the `OrderAdd` messages of one instrument their `Per-Instrument Seq` values in the sequence that the venue added the orders. A new order goes to the back of the queue at its price.
-3. Keep the queue position of an order until its `OrderCancel`. An `OrderExecute` that leaves quantity does not change the position. When the venue changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
+3. Keep the queue position of an order until its `OrderCancel`. An `OrderExecute` that leaves quantity does not change the position, and an `OrderReduce` does not change it. When the venue changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
 
 A subscriber of a feed with the declaration MAY get queue position from the sequence of these messages. A subscriber of a feed without the declaration MUST NOT get the queue position of two orders with the same side, price and `Enter Timestamp` from the sequence of the messages.
 
@@ -762,7 +807,7 @@ A typical publisher session proceeds as follows:
 2. Begins emitting `InstrumentDefinition` on the `refdata` port, paced evenly across the definition cycle period (recommended 30 s per the [Reference Data Distribution supplement](../reference-data/spec.md)).
 3. Begins emitting `ManifestSummary` with `Valid = 1` on the `refdata` port at the manifest cadence (recommended 1 s).
 4. Begins emitting `SnapshotBegin` / `SnapshotOrder` / `SnapshotEnd` on the `snapshot` port, round-robin across active instruments, at the configured snapshot cycle period.
-5. Begins emitting `OrderAdd`, `OrderCancel`, `OrderExecute`, `Trade`, and (optionally) `BatchBoundary` on the `mktdata` port as venue events arrive. Emits `Heartbeat` on `mktdata` when idle.
+5. Begins emitting `OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce`, `Trade`, and (optionally) `BatchBoundary` on the `mktdata` port as venue events arrive. Emits `Heartbeat` on `mktdata` when idle.
 6. When the published instrument set changes → bumps `Manifest Seq`, retags subsequent `InstrumentDefinition` retransmissions, emits an updated `ManifestSummary`, and ensures the next snapshot cycle includes the new set.
 7. On shutdown → emits `EndOfSession` on the `mktdata` port.
 
@@ -779,6 +824,7 @@ Per-message wire costs:
 | OrderAdd | 52 B | ~23 per 1,232-byte frame |
 | OrderCancel | 32 B | ~37 per frame |
 | OrderExecute | 56 B | ~21 per frame |
+| OrderReduce | 40 B | ~30 per frame |
 | Trade | 52 B | ~23 per frame |
 | BatchBoundary | 16 B | ~75 per frame |
 | InstrumentReset | 28 B | ~43 per frame |
@@ -810,7 +856,7 @@ The format is fixed-size and binary; parsing requires no allocation, no string h
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.5.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.6.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -828,6 +874,8 @@ Existing field layouts and semantics will not change within the `3.x` line. The 
 A subscriber MUST reject a frame whose Schema Version it does not implement rather than attempt a best-effort parse.
 
 ### Changes
+
+**3.6.0** — added `0x15` [OrderReduce](#0x15-orderreduce-40-bytes): a decrease in the quantity of a resting order with no trade. The order keeps its place in the book. A publisher that knows that a decrease has no trade MUST send `OrderReduce` and not `OrderExecute`. A subscriber that maintains book state MUST apply it. A new message type in the reserved range, under the forward-compatibility rules below. No other message changes. Schema Version remains `3`.
 
 **3.5.0** — added [Queue Position](#queue-position). A publisher MAY declare that its feed carries queue position. A publisher that makes the declaration MUST send `SnapshotOrder` messages in queue position, MUST give `OrderAdd` messages their `Per-Instrument Seq` values in the sequence that the venue added the orders, and MUST keep an order's position until its `OrderCancel`. A subscriber of a feed without the declaration MUST NOT order two orders with the same side, price and `Enter Timestamp` by the sequence of the messages. No wire-layout change. No requirement changes for a publisher that does not make the declaration. Schema Version remains `3`.
 
