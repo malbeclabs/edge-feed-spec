@@ -774,17 +774,23 @@ The snapshot cycle period is not advertised in-band in this version of the spec.
 
 ### Queue Position
 
-`Enter Timestamp` does not give the queue position of two orders that have the same side, price and `Enter Timestamp`. At a venue that matches in blocks, every order that one block adds at one price has the same `Enter Timestamp`.
+`Enter Timestamp` does not give the queue position of two orders that have the same side, price and `Enter Timestamp`. At a matching engine that matches in blocks, every order that one block adds at one price has the same `Enter Timestamp`.
 
-A publisher MAY declare that its feed carries queue position. The publisher states the declaration in its feed documentation. A publisher that does not know its venue's queue position MUST NOT make the declaration.
+A publisher MAY declare that its feed carries queue position. The declaration is published out of band, in the feed's documentation. A publisher MUST NOT make the declaration unless rules 1 to 3 give the queue position of every order.
 
 A publisher that makes the declaration MUST:
 
+<<<<<<< HEAD
 1. In each snapshot group, send the `SnapshotOrder` messages of one side and one price in queue position. The order at the front of the queue goes first.
 2. Give the `OrderAdd` messages of one instrument their `Per-Instrument Seq` values in the sequence that the venue added the orders. A new order goes to the back of the queue at its price.
 3. Keep the queue position of an order until its `OrderCancel`. An `OrderExecute` that leaves quantity does not change the position, and an `OrderReduce` does not change it. When the venue changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
+=======
+1. In each snapshot group, send the `SnapshotOrder` messages of one side and one price in queue position. The order at the front of the queue goes first. The sequence of the `SnapshotOrder` messages is the `snapshot`-port `Sequence Number` of their frames, then their position in the frame.
+2. Give the `OrderAdd` messages of one instrument their `Per-Instrument Seq` values in the sequence that the orders go to the back of the queue. Each `OrderAdd` puts its order at the back of the queue at its price.
+3. Keep the queue position of an order until its `OrderCancel`. An `OrderExecute` that leaves quantity does not change the position. When the matching engine changes an order so that the order loses its position, send `OrderCancel` for the order and then `OrderAdd`.
+>>>>>>> mbo-queue-position
 
-A subscriber of a feed with the declaration MAY get queue position from the sequence of these messages. A subscriber of a feed without the declaration MUST NOT get the queue position of two orders with the same side, price and `Enter Timestamp` from the sequence of the messages.
+On a feed with the declaration, the sequence of the messages gives the queue position. `Enter Timestamp` does not change it. On a feed without the declaration, the sequence of the messages does not give the queue position of two orders with the same side, price and `Enter Timestamp`.
 
 ### Inconsistency Detection and Per-Instrument Reset
 
@@ -875,9 +881,13 @@ A subscriber MUST reject a frame whose Schema Version it does not implement rath
 
 ### Changes
 
+<<<<<<< HEAD
 **3.6.0** — added `0x15` [OrderReduce](#0x15-orderreduce-40-bytes): a decrease in the quantity of a resting order with no trade. The order keeps its place in the book. A publisher that knows that a decrease has no trade MUST send `OrderReduce` and not `OrderExecute`. A subscriber that maintains book state MUST apply it. A new message type in the reserved range, under the forward-compatibility rules below. No other message changes. Schema Version remains `3`.
 
 **3.5.0** — added [Queue Position](#queue-position). A publisher MAY declare that its feed carries queue position. A publisher that makes the declaration MUST send `SnapshotOrder` messages in queue position, MUST give `OrderAdd` messages their `Per-Instrument Seq` values in the sequence that the venue added the orders, and MUST keep an order's position until its `OrderCancel`. A subscriber of a feed without the declaration MUST NOT order two orders with the same side, price and `Enter Timestamp` by the sequence of the messages. No wire-layout change. No requirement changes for a publisher that does not make the declaration. Schema Version remains `3`.
+=======
+**3.5.0** — added [Queue Position](#queue-position). A publisher MAY declare that its feed carries queue position, and MUST NOT make the declaration unless its messages give the queue position of every order. A publisher that makes the declaration MUST send `SnapshotOrder` messages in queue position, MUST give `OrderAdd` messages their `Per-Instrument Seq` values in the sequence that the orders go to the back of the queue, and MUST keep an order's position until its `OrderCancel`. On a feed with the declaration, the sequence of the messages gives the queue position and `Enter Timestamp` does not change it. On a feed without it, the sequence of the messages does not give the queue position of tied orders. No wire-layout change. No requirement changes for a publisher that does not make the declaration. Schema Version remains `3`.
+>>>>>>> mbo-queue-position
 
 **3.4.0** — added Asset Class value `6` (Dated Future) to the value table, as top-of-book defines it. The top-of-book publisher rules for `Expiry` and `Settle Type` apply. Additive: receivers already MUST accept any `u8` and treat unknown values as `0`. No wire-layout change; Schema Version remains `3`. Also in this release: `char[N]` is UTF-8 text in place of ASCII, under the new [Text fields](#text-fields) rules. Every ASCII value stays valid. A publisher MUST write valid UTF-8, MUST truncate at a code point boundary and MUST NOT write `0x00` inside the text, and SHOULD write NFC. A decoder MUST accept bytes above `0x7F` and MUST NOT discard a message over invalid UTF-8. This is additive: it adds allowed values, and no field moves or changes size or meaning. A decoder that rejected bytes above `0x7F` must now accept them.
 
