@@ -462,7 +462,7 @@ Subscribers maintaining book state MUST update the resting order's remaining qua
 
 Optional delimiter marking an atomic batch of updates. Publishers whose upstream has natural batch semantics (blockchain blocks, matching-engine rounds, exchange message-group boundaries) MAY emit this message after every batch of deltas. Publishers whose upstream streams continuously MAY omit it entirely. Subscribers MUST tolerate its absence.
 
-A publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch that has no deltas on that channel. If a publisher omits `BatchBoundary` for a batch, `Batch ID` skips that value. A subscriber MUST NOT treat a skipped `Batch ID` as loss. The `Sequence Number` shows loss, including a lost `BatchBoundary`.
+A publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch that has no deltas on that channel. If a publisher omits `BatchBoundary` for a batch, `Batch ID` can then skip a value. A subscriber MUST NOT treat a skipped `Batch ID` as loss. The `Sequence Number` shows loss, including a lost `BatchBoundary`.
 
 Semantics: *all `mktdata` deltas arriving between the previous `BatchBoundary` (or the start of the channel) and this `BatchBoundary` apply atomically. Book states observed between the previous and this boundary are not guaranteed to be consistency points; the state at the boundary is.*
 
@@ -900,7 +900,7 @@ A subscriber MUST reject a frame whose Schema Version it does not implement rath
 
 ### Changes
 
-**3.8.0** — a publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch with no deltas on that channel. `Batch ID` can skip values, and a subscriber MUST NOT treat a skipped `Batch ID` as loss: the `Sequence Number` shows loss. 3.7.0 did not say which reading applies. No wire-layout change. Schema Version remains `3`.
+**3.8.0** — a publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch with no deltas on that channel. `Batch ID` can skip values, and a subscriber MUST NOT treat a skipped `Batch ID` as loss: the `Sequence Number` shows loss. 3.7.0 did not say whether a publisher sends `BatchBoundary` for a batch with no deltas, or whether `Batch ID` can skip. No wire-layout change. Schema Version remains `3`.
 
 **3.7.0** — a publisher MUST NOT send `OrderReduce` on a `(channel, Source ID)` unless its feed documentation declares that it does, as for queue position. On a declared `(channel, Source ID)`, the publisher SHOULD send a decrease with no trade as `OrderReduce`. Without the declaration, the publisher MUST send a decrease with no trade that keeps the queue position of the order as an `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and a decrease with no trade that loses the queue position as `OrderCancel` and then `OrderAdd`. The `OrderExecute` section states the same rule. On every `(channel, Source ID)`, a publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and MUST state this in its feed documentation, as in 3.6.0. On a feed whose fills can carry `Trade ID` = `0` and `Aggressor Side` = `0`, the two values do not tell a decrease from a fill. This replaces the 3.6.0 SHOULD NOT, which no publisher could check: the wire does not carry the `MINOR` version. No wire-layout change. Schema Version remains `3`.
 
