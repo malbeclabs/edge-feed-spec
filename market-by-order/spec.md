@@ -4,7 +4,7 @@ The DoubleZero Market-by-Order Feed is a wire format for market-by-order (MBO) b
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed and the DoubleZero Midpoint Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades and the midpoint feed carries a single derived price per instrument, this feed carries the full resting-order population of each instrument, plus a continuous in-band snapshot mechanism that lets subscribers bootstrap and recover from packet loss over multicast alone.
 
-This document specifies version **3.6.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
+This document specifies version **3.7.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
 
 ---
 
@@ -403,7 +403,7 @@ Publishers SHOULD use the most accurate value available; receivers MUST accept a
 
 ### 0x12 OrderExecute (56 bytes)
 
-A single resting order was hit (partially or fully) by an aggressor. A decrease in quantity with no trade is an `OrderReduce`, not an `OrderExecute`. For a trade that hits N resting orders, the publisher emits N `OrderExecute` messages, all sharing the same `Trade ID`. A venue-level `Trade` summary MAY accompany them.
+A single resting order was hit (partially or fully) by an aggressor. On a `(channel, Source ID)` whose feed documentation declares `OrderReduce`, a decrease in quantity with no trade is an `OrderReduce`, not an `OrderExecute`. On a `(channel, Source ID)` without the declaration, a decrease in quantity with no trade that keeps the queue position of the order is an `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`. See [0x15 OrderReduce](#0x15-orderreduce-40-bytes). For a trade that hits N resting orders, the publisher emits N `OrderExecute` messages, all sharing the same `Trade ID`. A venue-level `Trade` summary MAY accompany them.
 
 ```
  0                   1                   2                   3
@@ -555,9 +555,20 @@ The quantity of a resting order decreased, and no trade occurred. Examples: a us
 
 Subscribers maintaining book state MUST set the resting order's remaining quantity to `New Quantity`. If `Reduce Flags` bit 0 is clear, the order keeps its queue position. If bit 0 is set, a subscriber that keeps queue position moves the order to the back of the queue at its price. A subscriber MAY receive `OrderReduce` for an Order ID it does not have in its book, or with a `New Quantity` that is not less than the order's remaining quantity (e.g., after a per-instrument gap, before recovery). Such messages SHOULD be discarded silently.
 
-A publisher that knows that a decrease has no trade SHOULD send it as `OrderReduce`. It MUST set `Reduce Flags` bit 0 when the matching engine moves the order to the back of the queue, and MUST clear it when the order keeps its position. A publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute`, and MUST state this in its feed documentation. That `OrderExecute` carries `Trade ID` = `0` and `Aggressor Side` = `0` (Unknown), so a subscriber can keep it out of trade statistics.
+A publisher MAY declare that its feed carries `OrderReduce`. The declaration is published out of band, in the feed's documentation. It names each `(channel, Source ID)` that it covers. A publisher MUST NOT send `OrderReduce` on a `(channel, Source ID)` that its feed documentation does not declare.
 
-A decoder built to a version before 3.6.0 skips `0x15`, as unknown types are skipped. The next delta of the instrument then has a `Per-Instrument Seq` gap, and the decoder loses that instrument's book until it recovers from a snapshot. A publisher SHOULD NOT send `OrderReduce` until its subscribers' decoders implement 3.6.0.
+On a declared `(channel, Source ID)`, a publisher that knows that a decrease has no trade SHOULD send it as `OrderReduce`. It MUST set `Reduce Flags` bit 0 when the matching engine moves the order to the back of the queue, and MUST clear it when the order keeps its position.
+
+On a `(channel, Source ID)` without the declaration, a publisher that knows that a decrease has no trade MUST send it as follows:
+
+1. If the order keeps its queue position, send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0` (Unknown).
+2. If the order loses its queue position, send `OrderCancel` for the order and then `OrderAdd`, as in [Queue Position](#queue-position) rule 3.
+
+On every `(channel, Source ID)`, declared or not, a publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute`, and MUST state this in its feed documentation. That `OrderExecute` MUST carry `Trade ID` = `0` and `Aggressor Side` = `0` (Unknown).
+
+A subscriber can use `Trade ID` = `0` with `Aggressor Side` = `0` to keep such an `OrderExecute` out of trade statistics only on a feed whose fills do not carry both values. A publisher that does not group executions into trades sends `Trade ID` = `0` on every fill, and it sends `Aggressor Side` = `0` on a fill when it does not know the aggressor. On such a feed, the two values do not tell a decrease with no trade from a fill.
+
+A decoder built to a version before 3.6.0 skips `0x15`, as unknown types are skipped. The next delta of the instrument then has a `Per-Instrument Seq` gap, and the decoder loses that instrument's book until it recovers from a snapshot. The wire does not carry the `MINOR` version, and a multicast publisher cannot know its subscribers' decoders. The declaration tells a subscriber to implement `OrderReduce` before it joins a declared `(channel, Source ID)`.
 
 `New Quantity` MUST be greater than zero and less than the order's remaining quantity before the decrease. A decrease to zero is an `OrderCancel`. An increase in quantity is not an `OrderReduce`: the publisher sends `OrderCancel` and then `OrderAdd`.
 
@@ -868,7 +879,7 @@ The format is fixed-size and binary; parsing requires no allocation, no string h
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.6.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.7.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -886,6 +897,8 @@ Existing field layouts and semantics will not change within the `3.x` line. The 
 A subscriber MUST reject a frame whose Schema Version it does not implement rather than attempt a best-effort parse.
 
 ### Changes
+
+**3.7.0** — a publisher MUST NOT send `OrderReduce` on a `(channel, Source ID)` unless its feed documentation declares that it does, as for queue position. On a declared `(channel, Source ID)`, the publisher SHOULD send a decrease with no trade as `OrderReduce`. Without the declaration, the publisher MUST send a decrease with no trade that keeps the queue position of the order as an `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and a decrease with no trade that loses the queue position as `OrderCancel` and then `OrderAdd`. The `OrderExecute` section states the same rule. On every `(channel, Source ID)`, a publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and MUST state this in its feed documentation, as in 3.6.0. On a feed whose fills can carry `Trade ID` = `0` and `Aggressor Side` = `0`, the two values do not tell a decrease from a fill. This replaces the 3.6.0 SHOULD NOT, which no publisher could check: the wire does not carry the `MINOR` version. No wire-layout change. Schema Version remains `3`.
 
 **3.6.0** — added `0x15` [OrderReduce](#0x15-orderreduce-40-bytes): a decrease in the quantity of a resting order with no trade. `Reduce Flags` bit 0 (position-lost) tells whether the matching engine moved the order to the back of the queue. A publisher that knows that a decrease has no trade SHOULD send `OrderReduce` and not `OrderExecute`. A publisher that cannot tell the two apart MAY send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and MUST state this in its feed documentation. A subscriber that maintains book state MUST apply `OrderReduce`. Queue Position rule 3 covers `OrderReduce`. A new message type in the reserved range, under the forward-compatibility rules above. A decoder built to an earlier version skips it, then sees a `Per-Instrument Seq` gap and loses the instrument's book until a snapshot, so a publisher SHOULD NOT send it until its subscribers' decoders implement 3.6.0. No other message changes. Schema Version remains `3`.
 
