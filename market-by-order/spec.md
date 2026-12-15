@@ -4,7 +4,7 @@ The DoubleZero Market-by-Order Feed is a wire format for market-by-order (MBO) b
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed and the DoubleZero Midpoint Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades and the midpoint feed carries a single derived price per instrument, this feed carries the full resting-order population of each instrument, plus a continuous in-band snapshot mechanism that lets subscribers bootstrap and recover from packet loss over multicast alone.
 
-This document specifies version **3.7.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
+This document specifies version **3.8.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
 
 ---
 
@@ -462,6 +462,8 @@ Subscribers maintaining book state MUST update the resting order's remaining qua
 
 Optional delimiter marking an atomic batch of updates. Publishers whose upstream has natural batch semantics (blockchain blocks, matching-engine rounds, exchange message-group boundaries) MAY emit this message after every batch of deltas. Publishers whose upstream streams continuously MAY omit it entirely. Subscribers MUST tolerate its absence.
 
+A publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch that has no deltas on that channel. If a publisher omits `BatchBoundary` for a batch, `Batch ID` can then skip a value. A subscriber MUST NOT treat a skipped `Batch ID` as loss. The `Sequence Number` shows loss, including a lost `BatchBoundary`.
+
 Semantics: *all `mktdata` deltas arriving between the previous `BatchBoundary` (or the start of the channel) and this `BatchBoundary` apply atomically. Book states observed between the previous and this boundary are not guaranteed to be consistency points; the state at the boundary is.*
 
 Subscribers with strict atomicity requirements MAY buffer deltas between boundaries and apply them as a group.
@@ -469,7 +471,7 @@ Subscribers with strict atomicity requirements MAY buffer deltas between boundar
 | Offset | Field | Type | Description |
 |--------|-------|------|-------------|
 | 0 | Header | 4B | Type=`0x13`, Length=16 |
-| 4 | Batch ID | `u32` | Publisher-defined, monotonically increasing within the current `Reset Count` era. For blockchain venues, SHOULD be the block number truncated to `u32`. |
+| 4 | Batch ID | `u32` | Publisher-defined, monotonically increasing within the current `Reset Count` era. It can skip values. For blockchain venues, SHOULD be the block number truncated to `u32`. |
 | 8 | Batch Time | `ts_ns` | Venue time of the batch |
 
 `BatchBoundary` is informational; a subscriber that ignores it MUST still produce a correct book state.
@@ -879,7 +881,7 @@ The format is fixed-size and binary; parsing requires no allocation, no string h
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.7.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.8.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -897,6 +899,8 @@ Existing field layouts and semantics will not change within the `3.x` line. The 
 A subscriber MUST reject a frame whose Schema Version it does not implement rather than attempt a best-effort parse.
 
 ### Changes
+
+**3.8.0** — a publisher that emits `BatchBoundary` on a channel SHOULD emit one for every batch, including a batch with no deltas on that channel. `Batch ID` can skip values, and a subscriber MUST NOT treat a skipped `Batch ID` as loss: the `Sequence Number` shows loss. 3.7.0 did not say whether a publisher sends `BatchBoundary` for a batch with no deltas, or whether `Batch ID` can skip. No wire-layout change. Schema Version remains `3`.
 
 **3.7.0** — a publisher MUST NOT send `OrderReduce` on a `(channel, Source ID)` unless its feed documentation declares that it does, as for queue position. On a declared `(channel, Source ID)`, the publisher SHOULD send a decrease with no trade as `OrderReduce`. Without the declaration, the publisher MUST send a decrease with no trade that keeps the queue position of the order as an `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and a decrease with no trade that loses the queue position as `OrderCancel` and then `OrderAdd`. The `OrderExecute` section states the same rule. On every `(channel, Source ID)`, a publisher that cannot tell a decrease with no trade from a fill MAY send `OrderExecute` with `Trade ID` = `0` and `Aggressor Side` = `0`, and MUST state this in its feed documentation, as in 3.6.0. On a feed whose fills can carry `Trade ID` = `0` and `Aggressor Side` = `0`, the two values do not tell a decrease from a fill. This replaces the 3.6.0 SHOULD NOT, which no publisher could check: the wire does not carry the `MINOR` version. No wire-layout change. Schema Version remains `3`.
 
