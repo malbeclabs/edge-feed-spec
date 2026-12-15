@@ -523,9 +523,11 @@ func withSnapEarlyLimit(t *testing.T, n int) {
 
 // A change adds instruments 2, 3 and 4 at 20 s, and the set freezes at 42 s.
 // Each is snapshotted at 21, 29 and 37 s, and the engine keeps only 4 groups:
-// 2, 3 and 4 at 21 s, and 2 at 29 s. A span across a group it did not keep is
-// unverifiable, reason truncated, not a violation: 2 from 29 s to 45 s, 3 and
-// 4 from 21 s to 45 s. A later span is judged again: 2 is not snapshotted from
+// 2, 3 and 4 at 21 s, and 2 at 29 s. Past that it keeps the latest group of
+// each instrument, at 37 s. The span to it can hold a group that the engine
+// did not keep: for 3 and 4, 16 s from 21 s to 37 s is unverifiable, reason
+// truncated, not a violation. For 2, 8 s from 29 s to 37 s is within the
+// cycle. The spans after 37 s are judged in full: 2 is not snapshotted from
 // 45 s to 61 s, which is a violation.
 func TestSnapCycleGroupsPastTheKeepLimitAreTruncated(t *testing.T) {
 	withSnapEarlyLimit(t, 4)
@@ -551,8 +553,42 @@ func TestSnapCycleGroupsPastTheKeepLimitAreTruncated(t *testing.T) {
 	if got.viol != 1 {
 		t.Errorf("%d violation(s), want 1: instrument 2 from 45 s to 61 s", got.viol)
 	}
-	if n := got.unver[core.ReasonTruncated]; n != 3 {
-		t.Errorf("%d truncated, want 3: one span across a dropped group for each of 2, 3 and 4", n)
+	if n := got.unver[core.ReasonTruncated]; n != 2 {
+		t.Errorf("%d truncated, want 2: instruments 3 and 4 from 21 s to 37 s", n)
+	}
+}
+
+// The engine keeps 1 group, of instrument 3 at 21 s. Instrument 2 has one
+// group, at 22 s, past the bound, and none after it. The group at 22 s is the
+// latest of 2, and every group after it is seen, so the 68 s from it to the end
+// of the window is a violation, not truncated.
+func TestSnapCycleGroupPastTheKeepLimitStartsAJudgedSpan(t *testing.T) {
+	withSnapEarlyLimit(t, 1)
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1)
+	for ts := 1.0; ts <= 90; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+	}
+	c.publishPartial(20, 2, 3, 1)
+	c.snapAt(21, 3, 21)
+	c.snapAt(22, 2, 22)
+	c.publish(30, 2, 1, 2, 3)
+	for ts := 29.0; ts <= 90; ts += 8 {
+		c.snapAt(ts, 3, uint64(ts))
+	}
+	c.snapAt(90, 1, 90)
+	var viol []string
+	got := countCycle(t, c.end())
+	for _, f := range c.ac.findings {
+		if f.RuleID == c.e.snapCycleRule() && f.Status == core.Violation {
+			viol = append(viol, fmt.Sprint(f.InstrumentID))
+		}
+	}
+	if got.viol != 1 || len(viol) != 1 || viol[0] != "2" {
+		t.Errorf("violations on %v, want one on instrument 2", viol)
+	}
+	if n := got.unver[core.ReasonTruncated]; n != 0 {
+		t.Errorf("%d truncated, want 0", n)
 	}
 }
 

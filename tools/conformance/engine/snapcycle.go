@@ -108,9 +108,11 @@ import (
 // early). At the freeze, the kept groups of each instrument that the change
 // added, sent at or after the change, are judged in order, before any later
 // group: the head ends at the first of them. The other kept groups are
-// discarded, and so are all of them when the era ends first. A group that
-// finds no room (maxSnapEarly) is recorded, and a span across it gives no
-// verdict.
+// discarded, and so are all of them when the era ends first. Past the bound
+// on kept groups (maxSnapEarly), only the latest group of each instrument is
+// kept: the span to it can hold groups that the engine did not keep, so it is
+// unverifiable when it is longer than its limit, and the spans after it are
+// judged in full.
 //
 // **An era change starts a new window.** Snapshot ID, Anchor Seq and the
 // published set all belong to the era. The old era's tails are judged against
@@ -150,11 +152,10 @@ type snapCycleState struct {
 	instr   map[uint32]*snapCycleInstr
 	// early holds the completed groups of instruments outside the known set,
 	// in order, while a set change waits for its freeze (snapSetEra.changing).
-	// snapCycleManifest judges or discards them at the freeze. earlyDropped is
-	// the Send Timestamp of the latest group of each instrument that early had
-	// no room for.
-	early        []snapDone
-	earlyDropped map[uint32]uint64
+	// snapCycleManifest judges or discards them at the freeze. earlyLast holds
+	// the latest group of each instrument that early had no room for.
+	early     []snapDone
+	earlyLast map[uint32]snapDone
 }
 
 // snapGap is a span (from, to) of Send Timestamps that a lost datagram can be
@@ -194,10 +195,9 @@ type snapDone struct {
 const maxSnapPending = 65536
 
 // maxSnapEarly bounds the groups of one instance that wait for a set change to
-// freeze (snapCycleState.early). Past it a group is not kept, and only its Send
-// Timestamp is recorded (snapCycleState.earlyDropped). A head or an interval
-// that spans it is unverifiable, reason truncated: the dropped group can have
-// been the snapshot that was due. A variable so that a test can lower it.
+// freeze (snapCycleState.early). Past it only the latest group of each
+// instrument is kept (snapCycleState.earlyLast). A variable so that a test can
+// lower it.
 var maxSnapEarly = 65536
 
 // snapCycleInstr is the snapshot cycle state of one instrument on one instance.
@@ -208,23 +208,6 @@ type snapCycleInstr struct {
 	lastSet bool
 	// intervals counts the judged intervals and heads, of any outcome.
 	intervals int
-	// dropped is the Send Timestamp of the latest group that the engine did not
-	// keep before the set froze (maxSnapEarly), or 0. The next span judged
-	// across it cannot be a violation.
-	dropped uint64
-}
-
-// droppedIn reports whether a group that the engine did not keep lies inside the
-// span from from to to. The kept groups all come before the dropped ones, and
-// the judged groups after the freeze all come after them, so the latest one
-// decides.
-func (in *snapCycleInstr) droppedIn(from, to uint64) bool {
-	return in != nil && in.dropped > from && in.dropped < to
-}
-
-// droppedNote is the detail of a span that a dropped group makes unverifiable.
-func droppedNote(id uint32, d time.Duration, limit time.Duration) string {
-	return fmt.Sprintf("instrument %d: %v without a judged periodic snapshot exceeds %v, but the engine did not keep a snapshot in that span while the set change waited for its freeze", id, d, limit)
 }
 
 // snapSetEra is the published set of one refdata instance in one era.
@@ -798,15 +781,15 @@ func (e *Engine) snapCycleJudge(pt *portTracker, st *snapCycleState, ch uint8, d
 	// freeze (snapCycleManifest).
 	if set, known := e.snapCycleSetFor(pt.src, ch, st); known {
 		if _, in := set.ids[d.instrID]; !in {
-			if set.changing() {
-				if len(st.early) < maxSnapEarly {
-					st.early = append(st.early, d)
-				} else {
-					if st.earlyDropped == nil {
-						st.earlyDropped = make(map[uint32]uint64)
-					}
-					st.earlyDropped[d.instrID] = max(st.earlyDropped[d.instrID], d.ts)
+			switch {
+			case !set.changing():
+			case len(st.early) < maxSnapEarly:
+				st.early = append(st.early, d)
+			default:
+				if st.earlyLast == nil {
+					st.earlyLast = make(map[uint32]snapDone)
 				}
+				st.earlyLast[d.instrID] = d
 			}
 			return
 		}
@@ -840,20 +823,13 @@ func (e *Engine) snapCyclePeriodic(pt *portTracker, st *snapCycleState, ch uint8
 	dur := time.Duration(d.ts - in.last)
 	in.intervals++
 	lossy, reason := e.snapCycleLossIn(pt.src, ch, st, in.last, d.ts, cycle, cycle)
-	dropped := in.droppedIn(in.last, d.ts)
-	if dropped {
-		in.dropped = 0
-	}
-	if !lossy && !dropped {
+	if !lossy {
 		e.snapPassAdd(ch, dur)
 	}
 	switch {
 	case dur <= cycle:
 		e.passed(rule, core.PortSnapshot, d.seq, ch, d.instrID,
 			fmt.Sprintf("instrument %d: %v between periodic snapshots, within the %v cycle", d.instrID, dur, cycle))
-	case dropped:
-		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
-			droppedNote(d.instrID, dur, cycle), core.ReasonTruncated)
 	case reason != "":
 		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
 			fmt.Sprintf("instrument %d: %v between periodic snapshots exceeds the %v cycle, but the snapshot port lost datagrams between them; check the path for loss",
@@ -874,10 +850,6 @@ func (e *Engine) snapCycleHead(st *snapCycleState, in *snapCycleInstr, ch uint8,
 		return
 	}
 	dur := time.Duration(d.ts - start)
-	dropped := in.droppedIn(start, d.ts)
-	if dropped {
-		in.dropped = 0
-	}
 	if dur <= limit {
 		return
 	}
@@ -885,11 +857,6 @@ func (e *Engine) snapCycleHead(st *snapCycleState, in *snapCycleInstr, ch uint8,
 	in.intervals++
 	cycle := limit
 	limit, within := snapColdHead(cold, dur, limit)
-	if dropped && !within {
-		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
-			droppedNote(d.instrID, dur, limit), core.ReasonTruncated)
-		return
-	}
 	if within {
 		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
 			snapColdHeadNote(d.instrID, dur, cycle), core.ReasonColdStart)
@@ -1165,33 +1132,60 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 	// superseded, and the head starts at this one.
 	for _, r := range before {
 		st := r.pt.snapCycle
-		if len(st.early) == 0 && len(st.earlyDropped) == 0 {
+		if len(st.early) == 0 && len(st.earlyLast) == 0 {
 			continue
 		}
 		if now, ok := e.snapCycleSetFor(r.key.src, r.key.ch, st); !ok || now != s {
 			continue
 		}
-		early, dropped := st.early, st.earlyDropped
-		st.early, st.earlyDropped = nil, nil
+		early, last := st.early, st.earlyLast
+		st.early, st.earlyLast = nil, nil
 		e.curSrc = r.key.src
 		for _, d := range early {
 			if _, in := s.ids[d.instrID]; in && d.ts >= changed {
 				e.snapCyclePeriodic(r.pt, st, r.key.ch, d)
 			}
 		}
-		// A dropped group is later than every kept one, so it is recorded on the
-		// instrument after the kept ones are judged.
-		for id, ts := range dropped {
-			if _, in := s.ids[id]; !in || ts < changed {
-				continue
+		// A group past the bound came after every kept group, so it is judged
+		// after them.
+		for _, id := range slices.Sorted(maps.Keys(last)) {
+			if _, in := s.ids[id]; in && last[id].ts >= changed {
+				e.snapCycleAfterDropped(st, r.key.ch, last[id])
 			}
-			in := st.instr[id]
-			if in == nil {
-				in = &snapCycleInstr{}
-				st.instr[id] = in
-			}
-			in.dropped = ts
 		}
+	}
+}
+
+// snapCycleAfterDropped judges the span to d, the latest group of an instrument
+// that the engine kept past maxSnapEarly while the set change waited for its
+// freeze. The engine did not keep the groups of the instrument between its last
+// kept group and d, so the span is unverifiable, reason truncated, when it is
+// longer than its limit, and nothing else. d is a periodic group, and every
+// group after it is seen, so the spans after it are judged in full.
+// Engine.curSrc must name the instance.
+func (e *Engine) snapCycleAfterDropped(st *snapCycleState, ch uint8, d snapDone) {
+	rule := e.snapCycleRule()
+	in := st.instr[d.instrID]
+	if in == nil {
+		in = &snapCycleInstr{}
+		st.instr[d.instrID] = in
+	}
+	from, limit := in.last, e.snapCycle(ch)
+	if !in.lastSet {
+		start, headLimit, _, ok := e.snapCycleClock(e.curSrc, st, ch, d.instrID)
+		if !ok {
+			return
+		}
+		from, limit = start, headLimit
+	}
+	if d.ts > from && time.Duration(d.ts-from) > limit {
+		in.intervals++
+		e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, d.seq, ch, d.instrID,
+			fmt.Sprintf("instrument %d: %v to this periodic snapshot exceeds %v, but the engine did not keep the snapshots in that span while the set change waited for its freeze", d.instrID, time.Duration(d.ts-from), limit),
+			core.ReasonTruncated)
+	}
+	if d.ts > in.last || !in.lastSet {
+		in.last, in.lastSet = d.ts, true
 	}
 }
 
@@ -1210,9 +1204,6 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 			tail = time.Duration(changed - in.last)
 		}
 		switch {
-		case tail > cycle && in.droppedIn(in.last, changed):
-			e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, st.endSeq, ch, id,
-				droppedNote(id, tail, cycle), core.ReasonTruncated)
 		case tail > cycle:
 			if _, reason := e.snapCycleLossIn(pt.src, ch, st, in.last, changed, cycle, cycle); reason != "" {
 				e.emitOwnReason(rule, core.Unverifiable, core.PortSnapshot, st.endSeq, ch, id,
@@ -1243,11 +1234,6 @@ func (e *Engine) snapCycleRemoved(pt *portTracker, ch uint8, id uint32, admitted
 	if within {
 		e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
 			snapColdHeadNote(id, d, headCycle))
-		return
-	}
-	if in.droppedIn(start, changed) {
-		e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
-			droppedNote(id, d, limit))
 		return
 	}
 	if _, reason := e.snapCycleLossIn(pt.src, ch, st, start, changed, limit, cycle); reason != "" {
@@ -1318,9 +1304,6 @@ func (e *Engine) snapCycleClose(pt *portTracker, ch uint8, evicted bool) {
 		case within:
 			e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
 				snapColdHeadNote(id, d, headCycle))
-		case in.droppedIn(start, wEnd):
-			e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
-				droppedNote(id, d, judged))
 		default:
 			limit := judged
 			if _, reason := e.snapCycleLossIn(pt.src, ch, st, start, wEnd, limit, cycle); reason != "" {
@@ -1367,9 +1350,6 @@ func (e *Engine) snapCycleTail(st *snapCycleState, in *snapCycleInstr, ch uint8,
 	case evicted:
 		e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
 			fmt.Sprintf("instrument %d: no periodic snapshot in the last %v, but the tracker was evicted with its buffer", id, tail))
-	case in.droppedIn(in.last, wEnd):
-		e.unverified(rule, core.ReasonTruncated, core.PortSnapshot, st.endSeq, ch, id,
-			droppedNote(id, tail, cycle))
 	case !known:
 		e.unverified(rule, core.ReasonColdStart, core.PortSnapshot, st.endSeq, ch, id,
 			fmt.Sprintf("instrument %d: no periodic snapshot in the last %v of window, but no published set was observed to show that it stayed in the set; bind --refdata-port to judge it", id, tail))
