@@ -100,6 +100,16 @@ import (
 // reference-data state. An instrument outside a known set owes no snapshot, so
 // its groups start no clock.
 //
+// **A set change is known before its set freezes.** The set freezes when every
+// definition of the new Manifest Seq is in, about one definition cycle after the
+// change. The publisher can snapshot an instrument that the change adds in that
+// time. So while a Valid=1 Manifest Seq change waits for its freeze, each
+// completed group of an instrument outside the known set is kept (snapCycleState.
+// early). At the freeze, the kept groups of each instrument that the change
+// added, sent at or after the change, are judged in order, before any later
+// group: the head ends at the first of them. The other kept groups are
+// discarded, and so are all of them when the era ends first.
+//
 // **An era change starts a new window.** Snapshot ID, Anchor Seq and the
 // published set all belong to the era. The old era's tails are judged against
 // the last datagram of the old era before the snapshot port enters the new one.
@@ -136,6 +146,10 @@ type snapCycleState struct {
 	open    snapOpen
 	pending []snapDone
 	instr   map[uint32]*snapCycleInstr
+	// early holds the completed groups of instruments outside the known set,
+	// in order, while a set change waits for its freeze (snapSetEra.changing).
+	// snapCycleManifest judges or discards them at the freeze.
+	early []snapDone
 }
 
 // snapGap is a span (from, to) of Send Timestamps that a lost datagram can be
@@ -174,6 +188,11 @@ type snapDone struct {
 // is judged as periodic, the reading that can only shorten an interval.
 const maxSnapPending = 65536
 
+// maxSnapEarly bounds the groups of one instance that wait for a set change to
+// freeze (snapCycleState.early). Past it a group is not kept, and the head of
+// an instrument that the change added can then end at a later group.
+const maxSnapEarly = 65536
+
 // snapCycleInstr is the snapshot cycle state of one instrument on one instance.
 type snapCycleInstr struct {
 	// last is the Send Timestamp of the last periodic snapshot. lastSet is false
@@ -200,6 +219,14 @@ type snapSetEra struct {
 	seq    uint16
 	seqSet bool
 	seqTS  uint64
+	// frozenSeq is the Manifest Seq of the frozen set in ids.
+	frozenSeq uint16
+}
+
+// changing reports whether a Valid=1 Manifest Seq change of the frozen set waits
+// for its freeze.
+func (s *snapSetEra) changing() bool {
+	return s.ids != nil && s.seqSet && s.seq != s.frozenSeq
 }
 
 // snapCycleSetState is the published set that the snapshot cycle rules read for
@@ -742,12 +769,25 @@ func (e *Engine) snapCycleJudge(pt *portTracker, st *snapCycleState, ch uint8, d
 		}
 	}
 	// An instrument outside a known published set owes no periodic snapshot, so
-	// its groups start no clock.
+	// its groups start no clock. While a set change waits for its freeze, the
+	// instrument can be one that the change adds: its group is kept for the
+	// freeze (snapCycleManifest).
 	if set, known := e.snapCycleSetFor(pt.src, ch, st); known {
 		if _, in := set.ids[d.instrID]; !in {
+			if set.changing() && len(st.early) < maxSnapEarly {
+				st.early = append(st.early, d)
+			}
 			return
 		}
 	}
+	e.snapCyclePeriodic(pt, st, ch, d)
+}
+
+// snapCyclePeriodic judges one periodic group of an instrument in the published
+// set, or of any instrument when no set is known: the head, or the interval
+// since the instrument's last periodic group. Engine.curSrc must name the
+// instance.
+func (e *Engine) snapCyclePeriodic(pt *portTracker, st *snapCycleState, ch uint8, d snapDone) {
 	rule := e.snapCycleRule()
 	cycle := e.snapCycle(ch)
 	in := st.instr[d.instrID]
@@ -1051,6 +1091,7 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 		}
 	}
 	s.ids = next
+	s.frozenSeq = seq
 	if e.snapCycleLatest == nil {
 		e.snapCycleLatest = make(map[uint8]refdataKey)
 	}
@@ -1067,6 +1108,29 @@ func (e *Engine) snapCycleManifest(k refdataKey, set map[uint32]struct{}, seq ui
 				continue
 			}
 			e.snapCycleRemoved(r.pt, r.key.ch, id, r.ids[id], changed)
+		}
+	}
+
+	// The groups that came after the change and before this freeze, of the
+	// instruments that the change added, are judged now, in order: they are
+	// before every group still to come. A head ends at the first of them. A
+	// group sent before the change came after a change that this one
+	// superseded, and the head starts at this one.
+	for _, r := range before {
+		st := r.pt.snapCycle
+		if len(st.early) == 0 {
+			continue
+		}
+		if now, ok := e.snapCycleSetFor(r.key.src, r.key.ch, st); !ok || now != s {
+			continue
+		}
+		early := st.early
+		st.early = nil
+		e.curSrc = r.key.src
+		for _, d := range early {
+			if _, in := s.ids[d.instrID]; in && d.ts >= changed {
+				e.snapCyclePeriodic(r.pt, st, r.key.ch, d)
+			}
 		}
 	}
 }

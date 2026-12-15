@@ -405,6 +405,113 @@ func TestSnapCycleMidRunAdmission(t *testing.T) {
 	})
 }
 
+// The publisher adds instrument 2 at 20 s, and the set freezes only at 42 s,
+// when every definition of the new Manifest Seq is in. The publisher can
+// snapshot 2 before the freeze. Those groups count: the head of 2 ends at its
+// first group after the change, not at its first group after the freeze, and
+// its intervals run from it: a 16 s interval between two groups before the
+// freeze is a violation. A first group just inside two cycles of the change
+// passes too. A first group past two cycles is still a violation. Instrument 9,
+// snapshotted while the change waits and not in the new set, owes nothing.
+func TestSnapCycleAdditionSnapshottedBeforeItsSetFreezes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, step float64
+		viol        int
+	}{
+		{"seconds after the change", 23, 8, 0},
+		{"a long interval before the freeze", 23, 16, 1},
+		{"just inside two cycles of the change", 39, 8, 0},
+		{"after the freeze, past two cycles of the change", 47, 8, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCycleTape(t, core.FeedMBP, cycleTest)
+			c.publish(0, 1, 1)
+			for ts := 1.0; ts <= 71; ts += 5 {
+				c.snapAt(ts, 1, uint64(ts))
+			}
+			c.publishPartial(20, 2, 2, 1)
+			c.snapAt(25, 9, 25)
+			for ts := tc.first; ts < 42; ts += tc.step {
+				c.snapAt(ts, 2, uint64(ts))
+			}
+			c.publish(42, 2, 1, 2)
+			for ts := 47.0; ts <= 71; ts += 8 {
+				c.snapAt(ts, 2, uint64(ts))
+			}
+			fs := c.end()
+			got := countCycle(t, fs)
+			if got.viol != tc.viol {
+				t.Errorf("instrument 2 first snapshotted %v s after the change: %d violation(s), want %d",
+					tc.first-20, got.viol, tc.viol)
+			}
+			for _, f := range fs {
+				if f.InstrumentID == 9 {
+					t.Errorf("instrument 9, not in the new set: %v %s", f.Status, f.Detail)
+				}
+			}
+		})
+	}
+}
+
+// A second Manifest Seq at 30 s supersedes the change at 20 s before the set
+// freezes at 52 s. Instrument 2 starts its clock at 30 s, the change that the
+// freeze ends. Its group at 23 s came before that change and is discarded: the
+// head runs from 30 s to its group at 45 s, within two cycles, and no interval
+// runs from 23 s.
+func TestSnapCycleSupersededChangeDiscardsItsGroups(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1)
+	for ts := 1.0; ts <= 81; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+	}
+	c.publishPartial(20, 2, 2, 1)
+	c.snapAt(23, 2, 23)
+	c.publishPartial(30, 3, 2, 1)
+	c.snapAt(45, 2, 45)
+	c.publish(52, 3, 1, 2)
+	for ts := 53.0; ts <= 81; ts += 8 {
+		c.snapAt(ts, 2, uint64(ts))
+	}
+	if got := countCycle(t, c.end()); got.viol != 0 {
+		t.Errorf("instrument 2 first snapshotted 15 s after the change that froze: %d violation(s), want 0", got.viol)
+	}
+}
+
+// The groups of an instrument outside the set are kept only while a set change
+// waits for its freeze, and the freeze takes them all. With no change waiting,
+// 100 groups of instrument 3 keep nothing. After the freeze that ends a change,
+// nothing is kept either.
+func TestSnapCycleKeepsGroupsOnlyWhileAChangeWaits(t *testing.T) {
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	// early judges the waiting groups, as a freeze does, and counts the kept ones.
+	early := func() int {
+		pt := c.e.ports[instanceKey{src: srcA, port: core.PortSnapshot, ch: cycleCh}]
+		if pt == nil || pt.snapCycle == nil {
+			t.Fatal("fixture: no snapshot cycle state")
+		}
+		c.e.snapCycleDrain(pt, pt.snapCycle, cycleCh, true)
+		return len(pt.snapCycle.early)
+	}
+	c.publish(0, 1, 1)
+	for i := range 100 {
+		c.snapAt(1+0.1*float64(i), 3, uint64(i))
+	}
+	if n := early(); n != 0 {
+		t.Errorf("no change waits: %d group(s) kept, want 0", n)
+	}
+	c.publishPartial(20, 2, 2, 1)
+	c.snapAt(21, 2, 21)
+	c.snapAt(22, 3, 22)
+	if n := early(); n != 2 {
+		t.Errorf("a change waits: %d group(s) kept, want 2", n)
+	}
+	c.publish(30, 2, 1, 2)
+	if n := early(); n != 0 {
+		t.Errorf("after the freeze: %d group(s) kept, want 0", n)
+	}
+}
+
 // Loss on the snapshot port between the two ends of a long interval, or after
 // the last snapshot of a long tail, makes the verdict unverifiable/loss: the lost
 // datagram can have carried the snapshot that was due.
