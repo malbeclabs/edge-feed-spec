@@ -507,8 +507,52 @@ func TestSnapCycleKeepsGroupsOnlyWhileAChangeWaits(t *testing.T) {
 		t.Errorf("a change waits: %d group(s) kept, want 2", n)
 	}
 	c.publish(30, 2, 1, 2)
+	c.snapAt(31, 3, 31)
 	if n := early(); n != 0 {
 		t.Errorf("after the freeze: %d group(s) kept, want 0", n)
+	}
+}
+
+// withSnapEarlyLimit sets maxSnapEarly for one test.
+func withSnapEarlyLimit(t *testing.T, n int) {
+	t.Helper()
+	old := maxSnapEarly
+	maxSnapEarly = n
+	t.Cleanup(func() { maxSnapEarly = old })
+}
+
+// A change adds instruments 2, 3 and 4 at 20 s, and the set freezes at 42 s.
+// Each is snapshotted at 21, 29 and 37 s, and the engine keeps only 4 groups:
+// 2, 3 and 4 at 21 s, and 2 at 29 s. A span across a group it did not keep is
+// unverifiable, reason truncated, not a violation: 2 from 29 s to 45 s, 3 and
+// 4 from 21 s to 45 s. A later span is judged again: 2 is not snapshotted from
+// 45 s to 61 s, which is a violation.
+func TestSnapCycleGroupsPastTheKeepLimitAreTruncated(t *testing.T) {
+	withSnapEarlyLimit(t, 4)
+	c := newCycleTape(t, core.FeedMBP, cycleTest)
+	c.publish(0, 1, 1)
+	for ts := 1.0; ts <= 71; ts += 5 {
+		c.snapAt(ts, 1, uint64(ts))
+	}
+	c.publishPartial(20, 2, 4, 1)
+	for _, ts := range []float64{21, 29, 37} {
+		for id := uint32(2); id <= 4; id++ {
+			c.snapAt(ts, id, uint64(ts))
+		}
+	}
+	c.publish(42, 2, 1, 2, 3, 4)
+	c.snapAt(45, 2, 45)
+	c.snapAt(61, 2, 61)
+	for _, ts := range []float64{45, 53, 61, 69} {
+		c.snapAt(ts, 3, uint64(ts))
+		c.snapAt(ts, 4, uint64(ts))
+	}
+	got := countCycle(t, c.end())
+	if got.viol != 1 {
+		t.Errorf("%d violation(s), want 1: instrument 2 from 45 s to 61 s", got.viol)
+	}
+	if n := got.unver[core.ReasonTruncated]; n != 3 {
+		t.Errorf("%d truncated, want 3: one span across a dropped group for each of 2, 3 and 4", n)
 	}
 }
 
