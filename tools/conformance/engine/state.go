@@ -250,13 +250,15 @@ type portTracker struct {
 	// higher arrived after an admission this series has not yet been given a gap
 	// for; a frame stamped equal has already spent it.
 	captureEpochSeen uint64
-	// lastHbSendTS is the SendTS of this instance's most-recent Heartbeat, the
-	// baseline for HEARTBEAT.CADENCE. Per instance because each publisher
-	// heartbeats on its own schedule: one baseline for a port let one arm's
-	// heartbeats cover another arm's total outage. Deliberately not cleared on an
-	// era advance — the cadence expectation spans a publisher reset.
-	lastHbSendTS    uint64
-	lastHbSendTSSet bool
+	// lastMktdataSendTS is the SendTS of this instance's most-recent mktdata
+	// frame of any type, the baseline for HEARTBEAT.CADENCE. Any frame, because a
+	// publisher sends a Heartbeat only while the mktdata path is otherwise idle.
+	// Per instance because each publisher keeps its own idle interval: one
+	// baseline for a port let one arm's frames cover another arm's total outage.
+	// Deliberately not cleared on an era advance — the cadence expectation spans
+	// a publisher reset.
+	lastMktdataSendTS    uint64
+	lastMktdataSendTSSet bool
 	// lastSeen orders instances for eviction; see Engine.instanceTrack.
 	lastSeen uint64
 }
