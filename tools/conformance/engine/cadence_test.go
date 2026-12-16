@@ -311,6 +311,56 @@ func TestHeartbeatCadenceSeqGapUnverifiable(t *testing.T) {
 	}
 }
 
+// processFrameAt is processFrame with the frame's SendTS set to sendTS. The
+// builders of the non-heartbeat frames do not set a SendTS.
+func processFrameAt(e *Engine, raw []byte, magic uint16, port core.Port, seq, sendTS uint64) {
+	f, sf := wire.Decode(raw, magic)
+	f.Header.Sequence = seq
+	f.Header.SendTS = sendTS
+	e.Process(srcA, f, port, sf)
+}
+
+// TestHeartbeatCadenceAnyFrameRestartsTheInterval: the publisher sends a
+// Heartbeat only while mktdata is idle, so a Quote restarts the interval.
+// Heartbeat at t=0, Quote at t=4s, Heartbeat at t=8s: the Heartbeats are 8s
+// apart, but no silence is longer than 4s. With a 5s threshold this is
+// conformant.
+func TestHeartbeatCadenceAnyFrameRestartsTheInterval(t *testing.T) {
+	cfg := Config{
+		Feed:            core.FeedTOB,
+		ExpectHeartbeat: 5 * time.Second,
+	}
+	e, ac := newCadenceEngine(cfg)
+
+	processFrame(e, buildHeartbeatFrame(wire.MagicTOB, 0, 1), wire.MagicTOB, core.PortMktData, 1)
+	processFrameAt(e, buildQuoteFrame(wire.MagicTOB, 1, 100), wire.MagicTOB, core.PortMktData, 2, 4*nsPerSec)
+	processFrame(e, buildHeartbeatFrame(wire.MagicTOB, 8*nsPerSec, 1), wire.MagicTOB, core.PortMktData, 3)
+	e.Flush()
+
+	if fs := findingsFor(ac, "HEARTBEAT.CADENCE"); len(fs) != 0 {
+		t.Errorf("HEARTBEAT.CADENCE: a Quote between two Heartbeats restarts the interval; got %d findings: %+v", len(fs), fs)
+	}
+}
+
+// TestHeartbeatCadenceSilenceEndedByAnyFrame: a silence longer than the
+// threshold is a violation also when a Quote, not a Heartbeat, ends it. The
+// publisher had to send a Heartbeat during the silence.
+func TestHeartbeatCadenceSilenceEndedByAnyFrame(t *testing.T) {
+	cfg := Config{
+		Feed:            core.FeedTOB,
+		ExpectHeartbeat: 1 * time.Second,
+	}
+	e, ac := newCadenceEngine(cfg)
+
+	processFrame(e, buildHeartbeatFrame(wire.MagicTOB, 0, 1), wire.MagicTOB, core.PortMktData, 1)
+	processFrameAt(e, buildQuoteFrame(wire.MagicTOB, 1, 100), wire.MagicTOB, core.PortMktData, 2, 3*nsPerSec)
+	e.Flush()
+
+	if !hasViolation(ac, "HEARTBEAT.CADENCE") {
+		t.Error("HEARTBEAT.CADENCE: expected Violation for a 3s silence ended by a Quote, with a 1s threshold")
+	}
+}
+
 // --- REFDATA.DEFINITION_CYCLE_COVERAGE tests ---
 
 // reachedReady is a helper sequence that builds cycle 1 (initial delivery):

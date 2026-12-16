@@ -108,7 +108,7 @@ var ruleDocs = map[string]RuleDoc{
 	"DELTA.PERINSTR_NO_SNAPSHOT_RESET": {"Per-Instrument Seq does not restart at a snapshot — only on a Reset Count change."},
 	"DELTA.PERINSTR_DUP_DIVERGENT":     {"A delta re-using a per-instrument seq carries identical payload; a divergent duplicate is non-conformant."},
 	"DELTA.PERINSTR_WRAP_BEFORE_RESET": {"The u32 Per-Instrument Seq does not wrap within an era without a reset."},
-	"HEARTBEAT.CADENCE":                {"Heartbeats arrive within the configured idle interval (enabled by --expect-heartbeat)."},
+	"HEARTBEAT.CADENCE":                {"No silence between two mktdata frames of one instance is longer than the configured idle interval; any frame restarts it (enabled by --expect-heartbeat)."},
 	"BATCH.ID_MONOTONIC":               {"BatchBoundary Batch ID is monotonic within a Reset Count era (forward skips allowed)."},
 
 	// --- MBO referential integrity (live order-id set) ---

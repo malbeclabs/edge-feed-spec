@@ -1063,8 +1063,8 @@ func (e *Engine) classify(item *bufferItem, pt *portTracker) {
 
 	e.checkTier1(f, port) // engine/tier1.go
 
-	// HEARTBEAT.CADENCE (Task 15): on the mktdata port, check that Heartbeat
-	// messages are not more than ExpectHeartbeat apart.  Timing uses SendTS
+	// HEARTBEAT.CADENCE (Task 15): on the mktdata port, check that no silence
+	// between two frames is longer than ExpectHeartbeat.  Timing uses SendTS
 	// (wire nanoseconds).  Gate on mktdata seq contiguity (dirtyWindow).
 	if port == core.PortMktData && e.cfg.ExpectHeartbeat > 0 {
 		e.checkHeartbeatCadence(f, port, pt)
@@ -1189,33 +1189,32 @@ func (e *Engine) mktdataObserved(ch uint8) bool {
 
 // checkHeartbeatCadence checks HEARTBEAT.CADENCE on the mktdata port.
 // Called from classify only when port == PortMktData and ExpectHeartbeat > 0.
-// Timing uses frame SendTS (nanoseconds). A gap > ExpectHeartbeat between
-// consecutive Heartbeat frames is a violation; a seq gap on the mktdata port
-// downgrades to Unverifiable.
+//
+// The specs tell the publisher to send a Heartbeat only while the mktdata path
+// is otherwise idle. A frame of any type therefore restarts the interval, and
+// the measured quantity is the silence between two consecutive mktdata frames
+// of one instance, not the gap between two Heartbeats. A Heartbeat-to-Heartbeat
+// gap fires on every conformant publisher that sends one Quote between two
+// Heartbeats. Timing uses frame SendTS (nanoseconds). A silence longer than
+// ExpectHeartbeat is a violation; a seq gap on the mktdata port downgrades it to
+// Unverifiable, because a lost frame can be the one that broke the silence.
 func (e *Engine) checkHeartbeatCadence(f *wire.Frame, port core.Port, pt *portTracker) {
-	for _, m := range f.Messages {
-		if m.Type != wire.TypeHeartbeat {
-			continue
-		}
-		sendTS := f.Header.SendTS
-		ch := f.Header.ChannelID
-		if pt.lastHbSendTSSet && sendTS >= pt.lastHbSendTS {
-			gap := time.Duration(sendTS-pt.lastHbSendTS) * time.Nanosecond
-			if gap > e.cfg.ExpectHeartbeat {
-				st := core.Violation
-				reason := ""
-				if pt.dirtyWindow {
-					st = core.Unverifiable
-					reason = core.ReasonLoss
-				}
-				e.Emit("HEARTBEAT.CADENCE", st, port, f.Header.Sequence, ch, 0,
-					fmt.Sprintf("heartbeat gap %v exceeds --expect-heartbeat %v",
-						gap, e.cfg.ExpectHeartbeat), reason)
+	sendTS := f.Header.SendTS
+	if pt.lastMktdataSendTSSet && sendTS >= pt.lastMktdataSendTS {
+		gap := time.Duration(sendTS-pt.lastMktdataSendTS) * time.Nanosecond
+		if gap > e.cfg.ExpectHeartbeat {
+			st := core.Violation
+			reason := ""
+			if pt.dirtyWindow {
+				st = core.Unverifiable
+				reason = core.ReasonLoss
 			}
+			e.Emit("HEARTBEAT.CADENCE", st, port, f.Header.Sequence, f.Header.ChannelID, 0,
+				fmt.Sprintf("mktdata silence %v exceeds --expect-heartbeat %v",
+					gap, e.cfg.ExpectHeartbeat), reason)
 		}
-		pt.lastHbSendTS, pt.lastHbSendTSSet = sendTS, true
-		break // one heartbeat per frame is the norm; a second would be caught by tier1
 	}
+	pt.lastMktdataSendTS, pt.lastMktdataSendTSSet = sendTS, true
 }
 
 // Flush drains every (port, channel) reorder buffer in seq order through the
