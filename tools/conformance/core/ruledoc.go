@@ -129,7 +129,7 @@ var ruleDocs = map[string]RuleDoc{
 
 	// --- MBO snapshot & recovery ---
 	"SNAP.BEGIN_ORDER_END_GROUPING":                   {"A snapshot is a well-formed Begin → exactly Total Orders × Order → End, with no inter-instrument interleave."},
-	"SNAP.TOTAL_ORDERS_COUNT_MATCH":                   {"The number of SnapshotOrder messages equals the group's declared Total Orders."},
+	"SNAP.TOTAL_ORDERS_COUNT_MATCH":                   {"The number of SnapshotOrder messages that carry the group's Snapshot ID equals the group's declared Total Orders."},
 	"SNAP.END_FIELDS_MATCH_BEGIN":                     {"SnapshotEnd's Instrument ID, Anchor Seq, and Snapshot ID match SnapshotBegin."},
 	"SNAP.ORDER_SNAPSHOT_ID_MATCH":                    {"Every SnapshotOrder's Snapshot ID matches its containing SnapshotBegin."},
 	"SNAP.SNAPSHOT_ORDER_NO_DUP_ORDER_ID":             {"No Order ID appears twice within one snapshot group."},
