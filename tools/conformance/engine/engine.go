@@ -776,7 +776,7 @@ func (e *Engine) markCorrupt(port core.Port, ruleID string, ch *uint8) {
 			}
 			for _, open := range s.openSnaps {
 				if open != nil {
-					open.dirty = true
+					open.taint()
 				}
 			}
 		}
