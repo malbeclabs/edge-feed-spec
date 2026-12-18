@@ -93,6 +93,22 @@ func orderExecuteBody(aggressorSide, execFlags uint8) func(*wb.Body) {
 	}
 }
 
+// orderReduceBody builds an OrderReduce body. reduceFlags 0 or 1 and reserved 0
+// are conformant, and newQty > 0 is conformant.
+func orderReduceBody(reduceFlags, reserved uint8, newQty uint64) func(*wb.Body) {
+	return func(b *wb.Body) {
+		b.U32(1)             // InstrumentID (body off 0)
+		b.U16(1)             // SourceID (body off 4)
+		b.U8(reduceFlags)    // ReduceFlags (body off 6)
+		b.U8(reserved)       // Reserved (body off 7)
+		b.U32(1)             // PerInstrumentSeq (body off 8)
+		b.U64(42)            // OrderID (body off 12)
+		b.U64(1_000_000_000) // Timestamp (body off 20)
+		b.U64(newQty)        // NewQuantity (body off 28)
+		// total body 36 bytes → msg 40
+	}
+}
+
 // instrResetBody builds an InstrumentReset body.
 // newAnchorSeq should equal the frame's seq for a conformant message.
 func instrResetBody(newAnchorSeq uint64) func(*wb.Body) {
@@ -181,6 +197,9 @@ func midpointBody(method, qualityFlags uint8, bookTS, computeTS uint64, midPrice
 	}
 }
 
+// portPtr returns a pointer to p, for the goodPort field of tier1Cases.
+func portPtr(p core.Port) *core.Port { return &p }
+
 // tier1Cases is separated out so TestEveryTier1RuleHasCase can reference it.
 func tier1Cases() []struct {
 	rule  string
@@ -189,6 +208,8 @@ func tier1Cases() []struct {
 	port  core.Port
 	bad   []byte
 	good  []byte
+	// goodPort is the port of good, when it is not port.
+	goodPort *core.Port
 } {
 	// Conformant frame seq for InstrumentReset tests.
 	const frameSeq = uint64(10)
@@ -200,6 +221,8 @@ func tier1Cases() []struct {
 		port  core.Port
 		bad   []byte
 		good  []byte
+		// goodPort is the port of good, when it is not port.
+		goodPort *core.Port
 	}{
 		// ---- Decoder-envelope rules: verify they propagate through Process/Emit ----
 		{
@@ -271,6 +294,39 @@ func tier1Cases() []struct {
 			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderAdd, 52, orderAddBody(0, 0, 10)).Bytes(),
 		},
 		{
+			rule:  "MSG.LENGTH_PER_TYPE",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// OrderReduce is 40 bytes. The bad message is 44 bytes, all of them
+			// present, so only the per-type check can report it.
+			bad: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 44, func(b *wb.Body) {
+				orderReduceBody(0, 0, 5)(b)
+				b.Pad(4)
+			}).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+		},
+		{
+			rule:  "MSG.WRONG_PORT_PLACEMENT",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortSnapshot,
+			// OrderReduce is a mktdata message: the same message on the mktdata
+			// port is good.
+			bad:      wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+			good:     wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+			goodPort: portPtr(core.PortMktData),
+		},
+		{
+			rule:  "MSG.UNKNOWN_TYPE_SKIPPED",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// No 1.x market-by-order release defines OrderReduce: 3.6.0 added it.
+			bad:  wb.Frame(wire.MagicMBO).Schema(1).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Schema(3).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+		},
+		{
 			rule:  "MSG.WRONG_PORT_PLACEMENT",
 			feed:  core.FeedMBO,
 			magic: wire.MagicMBO,
@@ -328,6 +384,24 @@ func tier1Cases() []struct {
 			bad:  wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderAdd, 52, orderAddBody(0, 0xE0, 10)).Bytes(),
 			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderAdd, 52, orderAddBody(0, 0, 10)).Bytes(),
 		},
+		{
+			rule:  "RESERVED.FIELD_BITS_ZERO",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// OrderReduce with Reduce Flags bit 1 set. Bit 0 (position-lost) is defined.
+			bad:  wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0x02, 0, 5)).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0x01, 0, 5)).Bytes(),
+		},
+		{
+			rule:  "RESERVED.FIELD_BITS_ZERO",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// OrderReduce with a non-zero Reserved byte.
+			bad:  wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0x80, 5)).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+		},
 		// ---- Heartbeat ----
 		{
 			rule:  "HEARTBEAT.CHANNEL_ID_MATCH",
@@ -362,6 +436,15 @@ func tier1Cases() []struct {
 			port:  core.PortMktData,
 			bad:   wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderAdd, 52, orderAddBody(0, 0, 0 /*qty=0*/)).Bytes(),
 			good:  wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderAdd, 52, orderAddBody(0, 0, 10)).Bytes(),
+		},
+		{
+			rule:  "FIELD.QTY_POSITIVE",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// A decrease to zero is an OrderCancel, not an OrderReduce.
+			bad:  wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 0 /*new qty=0*/)).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
 		},
 		// ---- InstrumentReset anchor ----
 		{
@@ -552,7 +635,11 @@ func TestTier1Rules(t *testing.T) {
 			if !fires(t, c.feed, c.magic, c.bad, c.port, c.rule) {
 				t.Errorf("%s did not fire on violating frame", c.rule)
 			}
-			if fires(t, c.feed, c.magic, c.good, c.port, c.rule) {
+			goodPort := c.port
+			if c.goodPort != nil {
+				goodPort = *c.goodPort
+			}
+			if fires(t, c.feed, c.magic, c.good, goodPort, c.rule) {
 				t.Errorf("%s fired on conformant frame", c.rule)
 			}
 		})
@@ -607,8 +694,8 @@ func TestExpectedMsgLenIsSchemaAware(t *testing.T) {
 			if typ == wire.TypeInstrumentDef {
 				continue // pinned separately above: 0x02 is expected to differ.
 			}
-			if typ == wire.TypeStrikeInterval {
-				continue // pinned separately below: 0x09 does not exist at schema 1.
+			if typ == wire.TypeStrikeInterval || typ == wire.TypeOrderReduce {
+				continue // pinned separately below: 0x09 and 0x15 do not exist at schema 1.
 			}
 			one := expectedMsgLen(feed, 1, uint8(typ))
 			three := expectedMsgLen(feed, 3, uint8(typ))
@@ -626,6 +713,19 @@ func TestExpectedMsgLenIsSchemaAware(t *testing.T) {
 		}
 		if got := expectedMsgLen(feed, 3, wire.TypeStrikeInterval); got != 40 {
 			t.Errorf("%s schema 3 StrikeInterval = %d, want 40", feed, got)
+		}
+	}
+	// OrderReduce is market-by-order only, from 3.6.0. It is absent at schema 1,
+	// and no other feed defines 0x15.
+	if got := expectedMsgLen(core.FeedMBO, 1, wire.TypeOrderReduce); got != 0 {
+		t.Errorf("mbo schema 1 OrderReduce = %d, want 0", got)
+	}
+	if got := expectedMsgLen(core.FeedMBO, 3, wire.TypeOrderReduce); got != 40 {
+		t.Errorf("mbo schema 3 OrderReduce = %d, want 40", got)
+	}
+	for _, feed := range []core.Feed{core.FeedTOB, core.FeedMBP, core.FeedMidpoint} {
+		if got := expectedMsgLen(feed, 3, wire.TypeOrderReduce); got != 0 {
+			t.Errorf("%s schema 3 OrderReduce = %d, want 0", feed, got)
 		}
 	}
 }

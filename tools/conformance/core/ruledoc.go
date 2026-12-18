@@ -94,12 +94,12 @@ var ruleDocs = map[string]RuleDoc{
 	"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT": {"Market-by-price: the ladder reconstructed from deltas matches the snapshot captured at the same Last Instrument Seq."},
 	"MBP.SNAP.CYCLE_PERIOD":                        {"Market-by-price: each instrument in the published set gets a periodic snapshot at least once per snapshot cycle period, on each channel instance (enabled by --expect-snapshot-cycle)."},
 	"MSG.RESERVED_TYPE_0X03_0X05":                  {"Reserved MBO type IDs 0x03 and 0x05 are never emitted."},
-	"RESERVED.FIELD_BITS_ZERO":                     {"Reserved flag bits and padding are zero (OrderAdd flags 5–7, Execute flags 2–7, named padding)."},
+	"RESERVED.FIELD_BITS_ZERO":                     {"Reserved flag bits and padding are zero (OrderAdd flags 5–7, Execute flags 2–7, OrderReduce flags 1–7 and its Reserved byte, named padding)."},
 	"HEARTBEAT.CHANNEL_ID_MATCH":                   {"A Heartbeat's embedded Channel ID matches the frame header's Channel ID."},
 	"FIELD.SIDE_ENUM":                              {"OrderAdd.Side is 0 or 1."},
 	"FIELD.AGGRESSOR_SIDE_ENUM":                    {"OrderExecute/Trade Aggressor Side is 0, 1, or 2."},
 	"RESET.ANCHOR_SEQ_IS_CURRENT_FRAME":            {"InstrumentReset.NewAnchorSeq equals the carrying mktdata frame's own sequence number."},
-	"FIELD.QTY_POSITIVE":                           {"OrderAdd.Quantity is greater than zero."},
+	"FIELD.QTY_POSITIVE":                           {"OrderAdd Quantity and OrderReduce New Quantity are greater than zero."},
 	"SNAP.ORDER_STRUCT_VALID":                      {"SnapshotOrder fields are valid: Side 0/1, reserved Order Flags bits 5–7 zero, Quantity > 0."},
 
 	// --- MBO delta sequencing (counters) ---

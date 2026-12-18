@@ -59,6 +59,11 @@ func expectedMsgLen(feed core.Feed, schema uint8, typ uint8) uint8 {
 		return 16
 	case wire.TypeInstrReset:
 		return 28
+	case wire.TypeOrderReduce: // 0x15
+		if carriesOrderReduce(feed, schema) {
+			return 40
+		}
+		return 0
 	case wire.TypeSnapshotBegin:
 		// **MBP is a prefix-superset**: bytes 0-35 are MBO's layout, with
 		// `Depth Bound` appended at offset 36. Same Type ID, different length —
@@ -113,6 +118,14 @@ func carriesStrikeInterval(feed core.Feed, schema uint8) bool {
 	return (feed == core.FeedTOB || feed == core.FeedMBP) && schema == 3
 }
 
+// carriesOrderReduce reports whether the feed's spec defines OrderReduce (0x15)
+// at this schema version. market-by-order added it in 3.6.0. No 1.x release
+// defines it, so a schema-1 publisher that sends 0x15 sends an unknown type, and
+// MSG.UNKNOWN_TYPE_SKIPPED reports it.
+func carriesOrderReduce(feed core.Feed, schema uint8) bool {
+	return feed == core.FeedMBO && schema == 3
+}
+
 // knownTypes returns the set of type IDs that are defined (non-reserved) in
 // this feed's spec.
 func knownTypes(feed core.Feed) map[uint8]bool {
@@ -148,6 +161,7 @@ func knownTypes(feed core.Feed) map[uint8]bool {
 			wire.TypeOrderExecute:  true,
 			wire.TypeBatchBoundary: true,
 			wire.TypeInstrReset:    true,
+			wire.TypeOrderReduce:   true,
 			wire.TypeSnapshotBegin: true,
 			wire.TypeSnapshotOrder: true,
 			wire.TypeSnapshotEnd:   true,
@@ -212,6 +226,7 @@ func portAllowed(feed core.Feed, typ uint8, port core.Port) bool {
 				typ == wire.TypeOrderAdd ||
 				typ == wire.TypeOrderCancel ||
 				typ == wire.TypeOrderExecute ||
+				typ == wire.TypeOrderReduce ||
 				typ == wire.TypeBatchBoundary ||
 				typ == wire.TypeInstrReset
 		case core.PortRefData:
@@ -266,7 +281,9 @@ func (e *Engine) checkTier1(f *wire.Frame, port core.Port) {
 
 		// MSG.UNKNOWN_TYPE_SKIPPED: type not in this feed's defined set (genuinely
 		// unassigned/forward-compat). Skipped via Message Length, reported as info.
-		if !known[m.Type] || (m.Type == wire.TypeStrikeInterval && !carriesStrikeInterval(e.cfg.Feed, f.Header.SchemaVersion)) {
+		if !known[m.Type] ||
+			(m.Type == wire.TypeStrikeInterval && !carriesStrikeInterval(e.cfg.Feed, f.Header.SchemaVersion)) ||
+			(m.Type == wire.TypeOrderReduce && !carriesOrderReduce(e.cfg.Feed, f.Header.SchemaVersion)) {
 			e.Emit("MSG.UNKNOWN_TYPE_SKIPPED", core.Pass, port, seq, ch, 0,
 				fmt.Sprintf("type 0x%02X skipped (unknown in feed %s)", m.Type, e.cfg.Feed))
 			continue // skip further per-type checks on unknown messages
@@ -470,6 +487,24 @@ func (e *Engine) checkTier1Message(f *wire.Frame, m wire.Message, port core.Port
 			if ef&0xFC != 0 {
 				e.Emit("RESERVED.FIELD_BITS_ZERO", core.Violation, port, seq, ch, 0,
 					fmt.Sprintf("OrderExecute exec_flags reserved bits 2-7 non-zero: 0x%02X", ef))
+			}
+
+		case wire.TypeOrderReduce:
+			// FIELD.QTY_POSITIVE: New Quantity must be > 0. A decrease to zero is
+			// an OrderCancel.
+			if orderReduceNewQuantity(m) == 0 {
+				e.Emit("FIELD.QTY_POSITIVE", core.Violation, port, seq, ch, 0,
+					"OrderReduce new_quantity is 0 (a decrease to zero is an OrderCancel)")
+			}
+			// RESERVED.FIELD_BITS_ZERO: Reduce Flags bits 1-7 and the Reserved byte
+			// must be zero.
+			if rf := orderReduceFlags(m); rf&^reducePositionLost != 0 {
+				e.Emit("RESERVED.FIELD_BITS_ZERO", core.Violation, port, seq, ch, 0,
+					fmt.Sprintf("OrderReduce reduce_flags reserved bits 1-7 non-zero: 0x%02X", rf))
+			}
+			if r := orderReduceReserved(m); r != 0 {
+				e.Emit("RESERVED.FIELD_BITS_ZERO", core.Violation, port, seq, ch, 0,
+					fmt.Sprintf("OrderReduce reserved byte non-zero: 0x%02X", r))
 			}
 
 		case wire.TypeTrade:

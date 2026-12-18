@@ -43,9 +43,9 @@ func bodyU64LE(m wire.Message, off int) uint64 {
 // spec offset 4 = Channel ID (u8); Body[0]
 func heartbeatChannelID(m wire.Message) uint8 { return bodyU8(m, 0) }
 
-// --- MBO delta shared fields (OrderAdd 0x10, OrderCancel 0x11, OrderExecute 0x12) ---
+// --- MBO delta shared fields (OrderAdd 0x10, OrderCancel 0x11, OrderExecute 0x12, OrderReduce 0x15) ---
 //
-// These three delta types share the same layout for the two fields used by the
+// These four delta types share the same layout for the two fields used by the
 // per-instrument seq tracker, and for the Order ID:
 //
 //	spec offset  4 = Instrument ID (u32 LE); Body[0]
@@ -100,6 +100,21 @@ func orderExecuteExecQuantity(m wire.Message) uint64 { return bodyU64LE(m, 44) }
 // --- InstrumentReset (0x14, 28 bytes total) ---
 // spec offset 12 = New Anchor Seq (u64); Body[8]
 func instrResetNewAnchorSeq(m wire.Message) uint64 { return bodyU64LE(m, 8) }
+
+// --- OrderReduce (0x15, 40 bytes total) ---
+// spec offset  8 = Source ID (u16);        Body[4]
+// spec offset 10 = Reduce Flags (u8);      Body[6]
+// spec offset 11 = Reserved (u8);          Body[7]
+// spec offset 16 = Order ID (u64);         Body[12]
+// spec offset 24 = Timestamp (u64);        Body[20]
+// spec offset 32 = New Quantity (u64);     Body[28]
+func orderReduceFlags(m wire.Message) uint8        { return bodyU8(m, 6) }
+func orderReduceReserved(m wire.Message) uint8     { return bodyU8(m, 7) }
+func orderReduceNewQuantity(m wire.Message) uint64 { return bodyU64LE(m, 28) }
+
+// reducePositionLost is Reduce Flags bit 0: the matching engine moved the order
+// to the back of the queue at its price. Bits 1-7 are reserved.
+const reducePositionLost = 0x01
 
 // --- BatchBoundary (0x13, 16 bytes total) ---
 // spec offset 4 = Batch ID (u32 LE); Body[0]
