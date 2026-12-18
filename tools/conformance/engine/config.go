@@ -37,6 +37,11 @@ type Config struct {
 	// pair that it does not name. It is not an off switch: with no pair, every
 	// OrderReduce is a violation.
 	ExpectOrderReduce Declarations
+	// ExpectQueuePosition is the (channel, Source ID) pairs whose feed
+	// documentation declares queue position. It turns on
+	// SNAP.QUEUE_POSITION_MATCHES_DELTAS, which checks the instruments of those
+	// pairs and reports na for the others.
+	ExpectQueuePosition Declarations
 
 	// SourceRegistry authorises TOB source IDs. May be nil (all allowed).
 	SourceRegistry SourceRegistry
@@ -58,6 +63,7 @@ type Config struct {
 //	HEARTBEAT.CADENCE               → ExpectHeartbeat
 //	SNAP.CYCLE_PERIOD               → ExpectSnapshotCycle
 //	MBP.SNAP.CYCLE_PERIOD           → ExpectSnapshotCycle
+//	SNAP.QUEUE_POSITION_MATCHES_DELTAS → ExpectQueuePosition
 func (c Config) Configured(ruleID string) bool {
 	switch ruleID {
 	case "REFDATA.MANIFEST_CADENCE":
@@ -84,6 +90,8 @@ func (c Config) Configured(ruleID string) bool {
 			}
 		}
 		return false
+	case "SNAP.QUEUE_POSITION_MATCHES_DELTAS":
+		return c.ExpectQueuePosition.Any()
 	default:
 		return false
 	}

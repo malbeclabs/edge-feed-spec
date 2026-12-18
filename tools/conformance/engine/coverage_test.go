@@ -101,6 +101,7 @@ var testedRules = map[string]string{
 	"SNAP.ROUND_ROBIN_COVERS_MANIFEST":                "TestRoundRobinViolationWhenInstrumentMissing (mbo_roundrobin_test.go)",
 	"SNAP.CYCLE_PERIOD":                               "TestSnapCycleRecoverySnapshotDoesNotCount/mbo, TestSnapCycleMarketByOrder (snapcycle_test.go)",
 	"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT":        "TestOracleMismatchSuspectedThenConfirmedFixedK (oracle_test.go)",
+	"SNAP.QUEUE_POSITION_MATCHES_DELTAS":              "TestQueuePosition* (queue_test.go)",
 	"RESET.SNAPSHOT_FOLLOWS":                          "TestResetNoRecoverySnapshot (mbo_reset_test.go)",
 	"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET":    "TestResetRecoveryWrongAnchor (mbo_reset_test.go)",
 	"RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR":     "TestResetNoDanglingDeltasAtOrBelowAnchor (mbo_detector_test.go)",

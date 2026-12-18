@@ -146,6 +146,7 @@ var ruleDocs = map[string]RuleDoc{
 	"SNAP.ROUND_ROBIN_COVERS_MANIFEST":                {"Every manifest instrument is snapshotted over a round-robin cycle."},
 	"SNAP.CYCLE_PERIOD":                               {"Each instrument in the published set gets a periodic snapshot at least once per snapshot cycle period, on each channel instance (enabled by --expect-snapshot-cycle)."},
 	"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT":        {"Oracle: the delta-derived book equals the snapshot at the Anchor Seq."},
+	"SNAP.QUEUE_POSITION_MATCHES_DELTAS":              {"On a (channel, Source ID) that declares queue position: the snapshot sends the orders of each side and price in the queue position that the deltas give."},
 	"RESET.SNAPSHOT_FOLLOWS":                          {"An InstrumentReset is followed by a recovery snapshot for that instrument before deltas resume."},
 	"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET":    {"The recovery snapshot's Anchor Seq equals the reset's new anchor; no premature delta resumption."},
 	"RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR":     {"The first post-reset delta carries per-instrument seq = recovery anchor + 1."},

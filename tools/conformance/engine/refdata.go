@@ -60,6 +60,11 @@ func isLaterSeq(b, a uint16) bool {
 type defInfo struct {
 	defaultMethod uint8
 	priceBound    uint8
+	// sourceID is the definition's Source ID. hasSource is false when the layout
+	// has none (schema 1, and midpoint). SNAP.QUEUE_POSITION_MATCHES_DELTAS reads
+	// it, because a snapshot group carries no Source ID.
+	sourceID  uint16
+	hasSource bool
 }
 
 // validZeroEvent is a ManifestSummary(Valid=0) seen with an established set, held
@@ -436,6 +441,16 @@ func (rs *refdataState) hasInstance(k refdataKey) bool {
 	}
 	_, ok := rs.e.ports[instanceKey{src: k.src, port: core.PortRefData, ch: k.ch}]
 	return ok
+}
+
+// setDefSource records the Source ID of the definition that onInstrumentDef
+// accepted last for instrID.
+func (rs *refdataState) setDefSource(k refdataKey, instrID uint32, src uint16) {
+	s := rs.channel(k)
+	if di, ok := s.defs[instrID]; ok {
+		di.sourceID, di.hasSource = src, true
+		s.defs[instrID] = di
+	}
 }
 
 // defInfoFor returns the defInfo for an instrument on a channel, plus ok=true
@@ -1226,6 +1241,11 @@ func (e *Engine) processRefdataFrame(f *wire.Frame, pt *portTracker) {
 				continue
 			}
 			accepted := e.refdata.onInstrumentDef(k, instrID, manifestSeq, defaultMethod, priceBound, sendTS, dirty, frameSeq)
+			if accepted {
+				if src, ok := instrDefSourceID(e.cfg.Feed, f.Header.SchemaVersion, m); ok {
+					e.refdata.setDefSource(k, instrID, src)
+				}
+			}
 			// StrikeInterval has no case of its own: the supplement reads it only as
 			// the message after an accepted definition.
 			if accepted && carriesStrikeInterval(e.cfg.Feed, f.Header.SchemaVersion) {
