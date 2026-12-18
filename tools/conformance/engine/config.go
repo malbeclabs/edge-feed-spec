@@ -31,6 +31,13 @@ type Config struct {
 	// count, so channels of one run can differ.
 	ExpectSnapshotCycleByChannel map[uint8]time.Duration
 
+	// ExpectOrderReduce is the (channel, Source ID) pairs whose feed
+	// documentation declares OrderReduce. A publisher MUST NOT send OrderReduce
+	// on another pair, so MSG.ORDER_REDUCE_DECLARED reports an OrderReduce on a
+	// pair that it does not name. It is not an off switch: with no pair, every
+	// OrderReduce is a violation.
+	ExpectOrderReduce Declarations
+
 	// SourceRegistry authorises TOB source IDs. May be nil (all allowed).
 	SourceRegistry SourceRegistry
 	// NoSnapshotPort is true when the run binds no snapshot port. No snapshot

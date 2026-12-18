@@ -47,12 +47,24 @@ func reduceStatuses(ac *allCapture, ruleID string) (n map[core.Status]int, reaso
 	return n, reasons
 }
 
+// newDeclaredReduceEngine is newMBOEngineW1 with OrderReduce declared on every
+// (channel, Source ID), so that MSG.ORDER_REDUCE_DECLARED passes.
+func newDeclaredReduceEngine(t *testing.T) (*Engine, *allCapture) {
+	t.Helper()
+	var decl Declarations
+	if err := decl.Set("*:*"); err != nil {
+		t.Fatal(err)
+	}
+	ac := &allCapture{}
+	return New(Config{Feed: core.FeedMBO, ReorderWindow: 1, ExpectOrderReduce: decl}, ac), ac
+}
+
 // TestOrderReduceAppliesToTheBook: an OrderReduce continues the per-instrument
 // series and sets the remaining quantity. A full-fill execute of the new
 // quantity then agrees with the book.
 func TestOrderReduceAppliesToTheBook(t *testing.T) {
 	const ch, instrID, orderID = uint8(1), uint32(400), uint64(401)
-	e, ac := newMBOEngineW1()
+	e, ac := newDeclaredReduceEngine(t)
 	seq := seedGaplessHistory(e, ch, instrID, 3, 1)
 	// A resting bid of 10.
 	runMktdataSeq(e, buildOrderAddExact(ch, instrID, 4, orderID, 0, 0, 1000, 100, 10), seq)
@@ -285,7 +297,7 @@ func TestOrderReduceToZero(t *testing.T) {
 	const ch, instrID, orderID = uint8(1), uint32(500), uint64(501)
 	for _, then := range []string{"batch_and_cancel", "reuse_id", "execute", "reduce"} {
 		t.Run(then, func(t *testing.T) {
-			e, ac := newMBOEngineW1()
+			e, ac := newDeclaredReduceEngine(t)
 			seq := seedGaplessHistory(e, ch, instrID, 3, 1)
 			runMktdataSeq(e, buildOrderAddWithQty(ch, instrID, 4, orderID, 10), seq)
 			seq++
@@ -367,5 +379,71 @@ func TestOrderReduceOfAnOrderTheSeedDroppedAtZero(t *testing.T) {
 	}
 	if !hasViolation(ac, "REF.REDUCE_QTY_DECREASES") {
 		t.Errorf("want REF.REDUCE_QTY_DECREASES violation%s", describe(ac.findings))
+	}
+}
+
+// TestOrderReduceDeclared: MSG.ORDER_REDUCE_DECLARED passes an OrderReduce on a
+// (channel, Source ID) that --expect-order-reduce names, and reports any other
+// as a violation, also with the flag unset.
+func TestOrderReduceDeclared(t *testing.T) {
+	// The message is on channel 1 with Source ID 1.
+	for _, tc := range []struct {
+		flag string
+		want core.Status
+	}{
+		{"", core.Violation},
+		{"1:1", core.Pass},
+		{"*:1", core.Pass},
+		{"1:*", core.Pass},
+		{"*:*", core.Pass},
+		{"2:1", core.Violation},
+		{"1:7", core.Violation},
+		{"2:7,1:1", core.Pass},
+	} {
+		var decl Declarations
+		if tc.flag != "" {
+			if err := decl.Set(tc.flag); err != nil {
+				t.Fatalf("Set(%q): %v", tc.flag, err)
+			}
+		}
+		ac := &allCapture{}
+		e := New(Config{Feed: core.FeedMBO, ReorderWindow: 1, ExpectOrderReduce: decl}, ac)
+		runMktdataSeq(e, buildOrderReduce(1, 1, 1, 1, 0, 1), 0)
+		e.Flush()
+
+		got := findingsFor(ac, "MSG.ORDER_REDUCE_DECLARED")
+		if len(got) != 1 || got[0].Status != tc.want {
+			t.Errorf("--expect-order-reduce=%q: got %v, want one %v", tc.flag, got, tc.want)
+		}
+	}
+}
+
+// TestOrderReduceDeclaredTooShort: an OrderReduce too short to hold its Source ID
+// is a violation when no item names its channel, and unverifiable with reason
+// superseded when an item does: MSG.LENGTH_PER_TYPE reports the message.
+func TestOrderReduceDeclaredTooShort(t *testing.T) {
+	raw := wb.Frame(wire.MagicMBO).Channel(1).Msg(wire.TypeOrderReduce, 8, func(b *wb.Body) { b.U32(1) }).Bytes()
+	for _, tc := range []struct {
+		flag   string
+		want   core.Status
+		reason string
+	}{
+		{"", core.Violation, ""},
+		{"2:1", core.Violation, ""},
+		{"1:7", core.Unverifiable, core.ReasonSuperseded},
+		{"*", core.Unverifiable, core.ReasonSuperseded},
+	} {
+		var decl Declarations
+		if err := decl.Set(tc.flag); err != nil {
+			t.Fatal(err)
+		}
+		ac := &allCapture{}
+		e := New(Config{Feed: core.FeedMBO, ReorderWindow: 1, ExpectOrderReduce: decl}, ac)
+		runMktdataSeq(e, raw, 0)
+		e.Flush()
+		got := findingsFor(ac, "MSG.ORDER_REDUCE_DECLARED")
+		if len(got) != 1 || got[0].Status != tc.want || got[0].Reason != tc.reason {
+			t.Errorf("--expect-order-reduce=%q: got %v, want one %v %q", tc.flag, got, tc.want, tc.reason)
+		}
 	}
 }

@@ -14,9 +14,15 @@ import (
 // Info-severity rules, with any status — Info rules are observability signals).
 func fires(t *testing.T, feed core.Feed, magic uint16, raw []byte, port core.Port, ruleID string) bool {
 	t.Helper()
+	return firesCfg(t, Config{Feed: feed, SourceRegistry: stubRegistry{}}, magic, raw, port, ruleID)
+}
+
+// firesCfg is fires with the Config cfg.
+func firesCfg(t *testing.T, cfg Config, magic uint16, raw []byte, port core.Port, ruleID string) bool {
+	t.Helper()
 	f, sf := wire.Decode(raw, magic)
 	ac := &allCapture{}
-	e := New(Config{Feed: feed, SourceRegistry: stubRegistry{}}, ac)
+	e := New(cfg, ac)
 	e.Process(srcA, f, port, sf)
 	e.Flush() // drain reorder buffer before inspecting findings
 	meta, ok := core.Lookup(ruleID)
@@ -197,6 +203,15 @@ func midpointBody(method, qualityFlags uint8, bookTS, computeTS uint64, midPrice
 	}
 }
 
+// declareOrderReduce returns a goodCfg that sets --expect-order-reduce to v.
+func declareOrderReduce(v string) func(*Config) {
+	return func(c *Config) {
+		if err := c.ExpectOrderReduce.Set(v); err != nil {
+			panic(err)
+		}
+	}
+}
+
 // portPtr returns a pointer to p, for the goodPort field of tier1Cases.
 func portPtr(p core.Port) *core.Port { return &p }
 
@@ -210,6 +225,8 @@ func tier1Cases() []struct {
 	good  []byte
 	// goodPort is the port of good, when it is not port.
 	goodPort *core.Port
+	// goodCfg changes the Config of the good run.
+	goodCfg func(*Config)
 } {
 	// Conformant frame seq for InstrumentReset tests.
 	const frameSeq = uint64(10)
@@ -223,6 +240,8 @@ func tier1Cases() []struct {
 		good  []byte
 		// goodPort is the port of good, when it is not port.
 		goodPort *core.Port
+		// goodCfg changes the Config of the good run.
+		goodCfg func(*Config)
 	}{
 		// ---- Decoder-envelope rules: verify they propagate through Process/Emit ----
 		{
@@ -325,6 +344,33 @@ func tier1Cases() []struct {
 			// No 1.x market-by-order release defines OrderReduce: 3.6.0 added it.
 			bad:  wb.Frame(wire.MagicMBO).Schema(1).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
 			good: wb.Frame(wire.MagicMBO).Schema(3).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+		},
+		{
+			rule:  "MSG.ORDER_REDUCE_DECLARED",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// The bad run has no --expect-order-reduce, so no (channel, Source ID)
+			// is declared. The good run declares channel 0, Source ID 1.
+			bad:     wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+			good:    wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 40, orderReduceBody(0, 0, 5)).Bytes(),
+			goodCfg: declareOrderReduce("0:1"),
+		},
+		{
+			rule:  "MSG.ORDER_REDUCE_DECLARED",
+			feed:  core.FeedMBO,
+			magic: wire.MagicMBO,
+			port:  core.PortMktData,
+			// A message of the wrong length still holds its Source ID.
+			bad: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 44, func(b *wb.Body) {
+				orderReduceBody(0, 0, 5)(b)
+				b.Pad(4)
+			}).Bytes(),
+			good: wb.Frame(wire.MagicMBO).Msg(wire.TypeOrderReduce, 44, func(b *wb.Body) {
+				orderReduceBody(0, 0, 5)(b)
+				b.Pad(4)
+			}).Bytes(),
+			goodCfg: declareOrderReduce("0:1"),
 		},
 		{
 			rule:  "MSG.WRONG_PORT_PLACEMENT",
@@ -639,7 +685,11 @@ func TestTier1Rules(t *testing.T) {
 			if c.goodPort != nil {
 				goodPort = *c.goodPort
 			}
-			if fires(t, c.feed, c.magic, c.good, goodPort, c.rule) {
+			cfg := Config{Feed: c.feed, SourceRegistry: stubRegistry{}}
+			if c.goodCfg != nil {
+				c.goodCfg(&cfg)
+			}
+			if firesCfg(t, cfg, c.magic, c.good, goodPort, c.rule) {
 				t.Errorf("%s fired on conformant frame", c.rule)
 			}
 		})

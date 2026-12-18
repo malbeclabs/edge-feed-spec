@@ -44,6 +44,10 @@ var Rules = []RuleMeta{
 	{"MSG.UNKNOWN_TYPE_SKIPPED", Info, 1, StateNone, allFeeds, false},
 	{"MSG.SNAPSHOT_FLAG_MATCHES_PORT", Must, 1, StateNone, mbpOnly, false},
 	{"MSG.RESERVED_TYPE_0X03_0X05", Should, 1, StateNone, mboOnly, false},
+	// The declaration is in the publisher's feed documentation, not on the wire,
+	// so the rule reads it from --expect-order-reduce. Not Conditional: with no
+	// declaration, an OrderReduce is a violation, not a skipped check.
+	{"MSG.ORDER_REDUCE_DECLARED", Must, 1, StateNone, mboOnly, false},
 	{"RESERVED.FIELD_BITS_ZERO", Should, 1, StateNone, mboOnly, false},
 	{"HEARTBEAT.CHANNEL_ID_MATCH", Should, 1, StateNone, allFeeds, false},
 	{"FIELD.SIDE_ENUM", Should, 1, StateNone, mboOnly, false},

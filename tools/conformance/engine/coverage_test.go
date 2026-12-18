@@ -43,6 +43,7 @@ var testedRules = map[string]string{
 	"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT": "TestMBPReconstructedBookMatchesSnapshot (mbp_consumer_test.go)",
 	"MBP.SNAP.CYCLE_PERIOD":                        "TestSnapCycleSlowPassViolates, TestSnapCycleCompliantRoundRobinPasses (snapcycle_test.go)",
 	"MSG.RESERVED_TYPE_0X03_0X05":                  "TestTier1Rules/MSG.RESERVED_TYPE_0X03_0X05 (tier1_test.go)",
+	"MSG.ORDER_REDUCE_DECLARED":                    "TestTier1Rules/MSG.ORDER_REDUCE_DECLARED (tier1_test.go), TestOrderReduceDeclared (mbo_reduce_test.go)",
 	"RESERVED.FIELD_BITS_ZERO":                     "TestTier1Rules/RESERVED.FIELD_BITS_ZERO (tier1_test.go)",
 	"HEARTBEAT.CHANNEL_ID_MATCH":                   "TestTier1Rules/HEARTBEAT.CHANNEL_ID_MATCH (tier1_test.go)",
 	"FIELD.SIDE_ENUM":                              "TestTier1Rules/FIELD.SIDE_ENUM (tier1_test.go)",

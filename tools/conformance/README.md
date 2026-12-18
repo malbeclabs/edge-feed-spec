@@ -1,6 +1,6 @@
 # dz-conformance
 
-A conformance subscriber for edge-feed publishers. Subscribes to one feed (TOB, Midpoint, MBO, or MBP) — live multicast or capture replay, `pcap` or `pcapng` — validates the feed against its subset of a 98-rule catalog drawn from the [edge-feed-spec](../../) (this repo), and returns a CI-friendly exit code. The subset is 32 to 72 rules depending on the feed — see [Rule catalog](#rule-catalog).
+A conformance subscriber for edge-feed publishers. Subscribes to one feed (TOB, Midpoint, MBO, or MBP) — live multicast or capture replay, `pcap` or `pcapng` — validates the feed against its subset of a 99-rule catalog drawn from the [edge-feed-spec](../../) (this repo), and returns a CI-friendly exit code. The subset is 32 to 73 rules depending on the feed — see [Rule catalog](#rule-catalog).
 
 Unlike a production consumer — which is tolerant of publisher quirks (skipping unknown types, ignoring reserved bits, recovering silently from loss) — this tool is **strict by design**: it flags every structural, sequence, and semantic violation its catalog covers, and never excuses one as a quirk. `core/registry.go` is the in-code source of truth for the full rule set.
 
@@ -77,7 +77,7 @@ Read them together. On the bundled market-by-price capture the reconstruction or
 
 Five of the capture's 38 completed snapshot groups were compared and matched; 29 were each an instrument's first group, adopted as its baseline with nothing yet to compare against, and 4 carried a `Last Instrument Seq` the delta port had not yet reached. The capture spans about one snapshot cycle, so one comparison per instrument that got a second group is the ceiling those bytes allow — a fact the previous output could not express, because it reported the same silence a run comparing zero groups would have.
 
-`core.ConditionalExec` marks the rules that owe a denominator, `engine/denominator.go` states the invariant, and `TestConditionalRulesReportADenominator` fails a run where one of them goes quiet. Rules gated on an `--expect-*` flag are a separate axis: they report nothing when the flag is unset, and `rule_info` says so statically before a frame arrives.
+`core.ConditionalExec` marks the rules that owe a denominator, `engine/denominator.go` states the invariant, and `TestConditionalRulesReportADenominator` fails a run where one of them goes quiet. Rules gated on an `--expect-*` flag are a separate axis: they report nothing when the flag is unset, and `rule_info` says so statically before a frame arrives. `--expect-order-reduce` is the exception: it does not gate a rule, it gives a declaration that `MSG.ORDER_REDUCE_DECLARED` reads, and with it unset that rule reports every `OrderReduce` as a violation (see [Feed documentation declarations](#feed-documentation-declarations)).
 
 ### Rules an unbound port starves
 
@@ -138,13 +138,13 @@ For the MBO feed the engine reconstructs the order book independently from both 
 
 ## Rule catalog
 
-The full 98-rule catalog — rule ID, severity, tier, applicable feeds — is defined in `core/registry.go` (the in-code source of truth), with one-line per-rule summaries in `core/ruledoc.go`. `core/registry_test.go` and `core/ruledoc_test.go` guarantee the set stays complete and documented.
+The full 99-rule catalog — rule ID, severity, tier, applicable feeds — is defined in `core/registry.go` (the in-code source of truth), with one-line per-rule summaries in `core/ruledoc.go`. `core/registry_test.go` and `core/ruledoc_test.go` guarantee the set stays complete and documented.
 
-**No feed sees all 98.** Each rule carries the feeds it applies to, and a run reports only its own feed's subset — `rule_info` publishes exactly that subset at startup, so the denominator is visible before a datagram arrives. The split today:
+**No feed sees all 99.** Each rule carries the feeds it applies to, and a run reports only its own feed's subset — `rule_info` publishes exactly that subset at startup, so the denominator is visible before a datagram arrives. The split today:
 
 | Feed | Feed-specific rules | Shared rules | Total |
 |------|--------------------:|-------------:|------:|
-| `mbo` | 47 | 25 | 72 |
+| `mbo` | 48 | 25 | 73 |
 | `tob` | 14 | 25 | 39 |
 | `mbp` | 14 | 25 | 39 |
 | `midpoint` | 7 | 25 | 32 |
@@ -264,6 +264,7 @@ With `--pcap`, the tool replays the capture in order and exits when the file is 
 | `--expect-definition-cycle` | `0` (off) | Expected definition-cycle duration; enables `REFDATA.DEFINITION_CYCLE_COVERAGE` |
 | `--expect-heartbeat` | `0` (off) | Expected heartbeat interval; enables `HEARTBEAT.CADENCE`. The rule measures the silence between two consecutive mktdata frames of one instance, because a publisher sends a Heartbeat only while mktdata is idle. A frame of any type restarts the interval. |
 | `--expect-snapshot-cycle` | `0` (off) | Expected snapshot cycle period, with the slack you allow included: one duration for every channel (`11000ms`), a period for each channel (`1=15s,2=60s`), or both (`11000ms,2=60s`); enables `SNAP.CYCLE_PERIOD` (`mbo`) and `MBP.SNAP.CYCLE_PERIOD` (`mbp`). See [Snapshot cycle period](#snapshot-cycle-period) |
+| `--expect-order-reduce` | none | The `(channel, Source ID)` pairs whose feed documentation declares `OrderReduce` (`mbo`), as `CHANNEL:SOURCE_ID` items (`1:7,2:7`); `*` is every value. `MSG.ORDER_REDUCE_DECLARED` reports an `OrderReduce` on any other pair. This flag does not turn a rule on: with it unset, every `OrderReduce` is a violation. See [Feed documentation declarations](#feed-documentation-declarations) |
 | `--json-report` | | Write a JSON findings report to this path |
 | `--rule-report` | | Write the [rule report](#rule-report) to this path: one entry for each rule outcome on each channel instance, with the sequence range of its evidence |
 | `-v` | `false` | Verbose logging (lowers the stderr threshold to INFO, surfacing `Unverifiable` findings; default is WARN) |
@@ -274,7 +275,13 @@ With `--pcap`, the tool replays the capture in order and exits when the file is 
 
 **Interface note.** On a multi-NIC host, the default IGMP join may use the wrong interface. Pass `--interface doublezero1` (or whatever the GRE tunnel interface is named) to join on the correct one.
 
-**Cadence/cycle flags.** The spec's suggested cadence values (1 s manifest, 30 s definition cycle, 15 s heartbeat) are recommendations, not requirements. These flags let you enforce the value agreed with your publisher. Rules without their corresponding flag set are downgraded to `info` or skipped — they never fire on an assumed hard-coded value. The snapshot cycle period has no default value at all: the spec does not advertise it in-band and says that a subscriber MUST NOT assume one, so without `--expect-snapshot-cycle` the snapshot cycle rules are not evaluated.
+**Cadence/cycle flags.** The spec's suggested cadence values (1 s manifest, 30 s definition cycle, 15 s heartbeat) are recommendations, not requirements. These flags let you enforce the value agreed with your publisher. Rules without their corresponding flag set are downgraded to `info` or skipped — they never fire on an assumed hard-coded value. The snapshot cycle period has no default value at all: the spec does not advertise it in-band and says that a subscriber MUST NOT assume one, so without `--expect-snapshot-cycle` the snapshot cycle rules are not evaluated. The declaration flags below are not cadence flags, and `--expect-order-reduce` does not work this way.
+
+### Feed documentation declarations
+
+The market-by-order spec lets a publisher declare a feature in its feed documentation, for each `(channel, Source ID)`. The wire does not carry the declaration, so the tool reads it from a flag. Give each pair that the documentation names as a `CHANNEL:SOURCE_ID` item. `*` in either half is every value: `*:7` is Source ID 7 on every channel, and a bare `*` is every pair. Separate items with commas, or give the flag more than once. Spaces around an item are ignored, and a space inside an item is an error. An empty value declares nothing, so `docker-compose.yml` passes `DZ_MBO_EXPECT_ORDER_REDUCE` (see `.env.example`) even when it is empty. The declaration flags apply to the `mbo` feed only: on another feed the tool prints a warning and ignores them.
+
+- **`OrderReduce`** (`--expect-order-reduce`). A publisher MUST NOT send `OrderReduce` on a `(channel, Source ID)` that its feed documentation does not declare (market-by-order 3.7.0). `MSG.ORDER_REDUCE_DECLARED` reports each `OrderReduce`: `pass` when the flag names its channel and Source ID, `violation` otherwise. This flag differs from the cadence flags: with it unset, the rule still runs, and every `OrderReduce` is a violation. A publisher that sends `OrderReduce` must have made the declaration, so the operator must give it. The tool prints a warning at startup on an `mbo` run with no pair, and `rule_info` states the rule. The violation names the flag value that covers the message. A message of the wrong length is checked too, because the rule reads only the Source ID; a message too short to hold it is a violation when no item names its channel, and `unverifiable` with reason `superseded` otherwise. The book rules (`REF.REDUCE_DANGLING_ORDER`, `REF.REDUCE_QTY_DECREASES`) do not read the flag: the book applies every `OrderReduce`, declared or not.
 
 ### Snapshot cycle period
 
@@ -490,6 +497,7 @@ For a 24/7 deployment:
 - **Supervise it.** A read error exits the process with code `2`; there is no internal reconnect (e.g. on an interface flap). Run under `systemd` or Docker with a restart policy such as `restart: unless-stopped`.
 - **Alert on metrics, not the exit code.** The `0/1/2` exit code is a batch artifact and is meaningless for a live instance (which only exits on signal/error). Live alerting watches `dz_conformance_violations_total` (and the `should`-graded `unverifiable`/`suspected` counters) via Prometheus.
 - **Tame log volume.** Status-based levels keep the default (`WARN`) stderr stream to confirmed violations plus `Suspected` (oracle candidates) — the `Unverifiable` firehose is suppressed unless `-v` is passed; `--log-throttle` (default `1s`) bounds repeats. See [Structured log](#structured-log).
+- **Set `--expect-order-reduce` before an `mbo` instance runs a release with `MSG.ORDER_REDUCE_DECLARED`.** That rule reports every `OrderReduce` on a `(channel, Source ID)` that the flag does not name as a `must` violation, and with the flag unset or empty it names none. On a feed that sends `OrderReduce`, an upgrade without the flag makes `ConformanceMustViolation` fire. Give the pairs that the feed documentation declares: `DZ_MBO_EXPECT_ORDER_REDUCE` in the [demo monitoring stack](#demo-monitoring-stack), or the flag in the deployment that starts the binary. See [Feed documentation declarations](#feed-documentation-declarations).
 - **Restarts reset deep verifiability, not structural checks.** Every restart re-enters cold-start: the stateful referential/oracle checks stay `Unverifiable` for an instrument until a snapshot group seeds its book (see [Known limitations](#known-limitations)). A restart inside a snapshot group reports the tail of that group (its SnapshotOrders and the SnapshotEnd that closes it, before the first SnapshotBegin seen from the channel instance) as `unverifiable`, reason `cold_start`. An orphan after that SnapshotEnd, of another Snapshot ID, or on a snapshot series received from Sequence Number 0, is graded; an orphan of an era that a Reset Count change ended is `unverifiable`, reason `transition`. A freeze of a channel instance's definition set keeps an open snapshot group whose instrument stays in the set. **Tier-1 structural rules are restart-immune** — magic, schema, datagram length, message-count, enum/port placement fire on every datagram regardless — so even a freshly (re)started or flapping instance still catches all structural non-conformance immediately; only the deep MBO/oracle coverage needs a stable, from-session-start process.
 
 Memory is bounded for indefinite operation: the per-`(era,seq)` dedup map is FIFO-evicted via a fixed `2×--reorder-window` ring (it does **not** grow with the sequence space), the per-instance tracker map is capped and evicts the least-recently-seen instance (see [Sequencing keys on the channel instance](#sequencing-keys-on-the-channel-instance)), books/trackers are keyed by the live instrument set and pruned on manifest bumps / cleared on era resets, and metric cardinality is fixed — each finding series is keyed by `feed × rule_id × source_addr` plus one small bounded enum (`severity`, `result`, or `reason`), never the free-form `detail`. `source_addr` is bounded too (see [The `source_addr` label](#the-source_addr-label)).

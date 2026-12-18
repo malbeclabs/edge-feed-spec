@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -175,6 +176,30 @@ func reportCaptureLoss(src input.Source) uint64 {
 	return n
 }
 
+// reportDeclarationFlags writes a startup warning about the feed documentation
+// declaration flags to w.
+//
+// On an mbo run with no --expect-order-reduce pair, MSG.ORDER_REDUCE_DECLARED
+// reports every OrderReduce as a must violation. That is the spec: a publisher
+// MUST NOT send OrderReduce without the declaration. But the operator must know
+// before the first OrderReduce that the flag decides the exit code.
+//
+// The flags apply to the mbo feed only. On another feed the engine does not read
+// them, so the warning says so instead of a silent no-op.
+func reportDeclarationFlags(w io.Writer, cfg engine.Config) {
+	if cfg.Feed != core.FeedMBO {
+		if cfg.ExpectOrderReduce.Any() {
+			_, _ = fmt.Fprintf(w, "dz-conformance: WARNING --expect-order-reduce applies to the mbo feed only; this %s run ignores it\n", cfg.Feed)
+		}
+		return
+	}
+	if !cfg.ExpectOrderReduce.Any() {
+		_, _ = fmt.Fprintf(w, "dz-conformance: WARNING --expect-order-reduce is not set, so MSG.ORDER_REDUCE_DECLARED "+
+			"reports every OrderReduce as a must violation. If the feed documentation declares OrderReduce, "+
+			"give its (channel, Source ID) pairs, for example --expect-order-reduce=1:7 (* for every value)\n")
+	}
+}
+
 // Run wires the full pipeline and returns an OS exit code (0 = pass, 1 = violation,
 // 2 = the run errored; see the read-error note on report.Meta).
 func Run(opts RunOpts) int {
@@ -253,6 +278,7 @@ func Run(opts RunOpts) int {
 
 	// Report, before a single frame is read, the rules this invocation cannot reach.
 	reportStarvedRules(rep, opts)
+	reportDeclarationFlags(os.Stderr, opts.Cfg)
 
 	// --- signal handling for live captures ---
 	done := make(chan struct{})

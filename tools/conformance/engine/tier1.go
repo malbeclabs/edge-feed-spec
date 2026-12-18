@@ -546,6 +546,12 @@ func (e *Engine) checkTier1Message(f *wire.Frame, m wire.Message, port core.Port
 		}
 	}
 
+	// MSG.ORDER_REDUCE_DECLARED also runs on a bad length: it needs only the
+	// Source ID, at body offset 4.
+	if m.Type == wire.TypeOrderReduce && carriesOrderReduce(e.cfg.Feed, f.Header.SchemaVersion) {
+		e.checkOrderReduceDeclared(m, port, ch, seq)
+	}
+
 	// TOB-specific checks (the STRUCT_LEN_TYPE rule fires even on a bad length).
 	if e.cfg.Feed == core.FeedTOB {
 		e.checkTier1TOB(m, port, ch, seq, lengthOK)
@@ -555,6 +561,51 @@ func (e *Engine) checkTier1Message(f *wire.Frame, m wire.Message, port core.Port
 	if e.cfg.Feed == core.FeedMidpoint {
 		e.checkTier1Mid(m, port, ch, seq, lengthOK)
 	}
+}
+
+// checkOrderReduceDeclared is MSG.ORDER_REDUCE_DECLARED for one OrderReduce.
+// market-by-order/spec.md, 0x15 OrderReduce: a publisher MUST NOT send
+// OrderReduce on a (channel, Source ID) that its feed documentation does not
+// declare. The declaration is not on the wire, so the operator gives it with
+// --expect-order-reduce. Each OrderReduce is one opportunity: pass when the flag
+// names its (channel, Source ID), violation otherwise.
+//
+// A message of the wrong length is checked too, because the rule reads only the
+// Source ID. A message too short to hold the Source ID is a violation when no
+// item names its channel, and unverifiable with reason superseded otherwise:
+// MSG.LENGTH_PER_TYPE reports the message.
+//
+// With the flag unset the rule still runs, and every OrderReduce is a
+// violation. A publisher that sends OrderReduce must have made the declaration,
+// and the operator who checks that publisher must give it to the tool. The
+// detail says which flag value covers the message.
+func (e *Engine) checkOrderReduceDeclared(m wire.Message, port core.Port, ch uint8, seq uint64) {
+	const rule = "MSG.ORDER_REDUCE_DECLARED"
+	var inst uint32
+	if len(m.Body) >= 4 {
+		inst = deltaInstrumentID(m)
+	}
+	if len(m.Body) < 6 {
+		if !e.cfg.ExpectOrderReduce.CoversChannel(ch) {
+			e.Emit(rule, core.Violation, port, seq, ch, inst,
+				fmt.Sprintf("OrderReduce on channel %d, for which no --expect-order-reduce item declares a Source ID "+
+					"(the message is too short to hold its own Source ID)", ch))
+			return
+		}
+		e.unverified(rule, core.ReasonSuperseded, port, seq, ch, inst,
+			fmt.Sprintf("OrderReduce on channel %d is too short to hold its Source ID (MSG.LENGTH_PER_TYPE reports it)", ch))
+		return
+	}
+	src := orderReduceSourceID(m)
+	if e.cfg.ExpectOrderReduce.Covers(ch, src) {
+		e.passed(rule, port, seq, ch, inst,
+			fmt.Sprintf("OrderReduce on channel %d, Source ID %d, which --expect-order-reduce declares", ch, src))
+		return
+	}
+	e.Emit(rule, core.Violation, port, seq, ch, inst,
+		fmt.Sprintf("OrderReduce on channel %d, Source ID %d, which no --expect-order-reduce item declares. "+
+			"A publisher must not send OrderReduce on a (channel, Source ID) that its feed documentation does not declare. "+
+			"If the documentation declares it, run with --expect-order-reduce=%d:%d", ch, src, ch, src))
 }
 
 // checkTier1TOB runs TOB-only Tier-1 checks (Quote and Trade). lengthOK is false
