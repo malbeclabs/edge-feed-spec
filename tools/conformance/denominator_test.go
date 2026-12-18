@@ -40,9 +40,13 @@ import (
 // Every mbo entry below is a consequence of what buildMBOGoldenEntries does *not*
 // contain — it emits Manifest, InstrumentDefinition, OrderAdd, OrderCancel,
 // Heartbeat and two snapshot groups. So these are one gap in the capture rather than
-// four independent excuses, and adding an InstrumentReset with its recovery snapshot
-// plus one OrderExecute would empty the map.
+// five independent excuses, and adding an InstrumentReset with its recovery snapshot,
+// one OrderExecute and one OrderReduce would empty the map.
 var noOpportunity = map[string]string{
+	// No OrderReduce. The capture has no feed documentation that declares it, so a
+	// conformant capture cannot carry one. Its pass, violation, unverifiable and na
+	// arms are asserted in engine/mbo_reduce_test.go.
+	"mbo/REF.REDUCE_QTY_DECREASES": "the capture contains no OrderReduce",
 	// No OrderExecute, so nothing ever carries an execution price. Its sibling
 	// FIELD.ORDERADD_PRICE_BOUND shares every line of the gate and is asserted below,
 	// so the path itself is covered.

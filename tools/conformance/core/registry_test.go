@@ -6,8 +6,8 @@ import (
 )
 
 func TestRegistryComplete(t *testing.T) {
-	if len(Rules) != 96 {
-		t.Fatalf("registry has %d rules, want 96", len(Rules))
+	if len(Rules) != 98 {
+		t.Fatalf("registry has %d rules, want 98", len(Rules))
 	}
 	seen := map[string]bool{}
 	for _, r := range Rules {
@@ -100,7 +100,7 @@ func TestSnapshotDrivenRulesExist(t *testing.T) {
 // README table in the same commit that changes a count here.
 func TestFeedRuleCounts(t *testing.T) {
 	want := map[Feed]int{
-		FeedMBO:      70,
+		FeedMBO:      72,
 		FeedTOB:      39,
 		FeedMBP:      39,
 		FeedMidpoint: 32,
@@ -163,6 +163,8 @@ func TestMBOInstanceRulesAreExactlyThese(t *testing.T) {
 		"REF.EXEC_OVERFILL":                               true,
 		"REF.FULLFILL_FLAG_DISAGREEMENT":                  true,
 		"REF.OPERATION_AFTER_REMOVAL":                     true,
+		"REF.REDUCE_DANGLING_ORDER":                       true,
+		"REF.REDUCE_QTY_DECREASES":                        true,
 		"REF.SIDE_PRICE_CONSISTENCY":                      true,
 		"RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR":     true,
 		"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET":    true,

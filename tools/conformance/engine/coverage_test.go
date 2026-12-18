@@ -67,6 +67,7 @@ var testedRules = map[string]string{
 	// --- MBO referential integrity (consumer, order_id_set) ---
 	"REF.EXEC_DANGLING_ORDER":     "TestExecDanglingOrder (mbo_ref_test.go)",
 	"REF.CANCEL_DANGLING_ORDER":   "TestCancelDanglingOrder (mbo_ref_test.go)",
+	"REF.REDUCE_DANGLING_ORDER":   "TestOrderReduceDangling, TestOrderReduceDanglingAfterGap (mbo_reduce_test.go)",
 	"REF.DUPLICATE_LIVE_ORDERADD": "TestDuplicateLiveOrderAdd (mbo_ref_test.go)",
 	"REF.OPERATION_AFTER_REMOVAL": "TestOperationAfterRemoval (mbo_ref_test.go)",
 	"REF.SIDE_PRICE_CONSISTENCY":  "TestSidePriceConsistency (mbo_ref_test.go)",
@@ -76,6 +77,7 @@ var testedRules = map[string]string{
 	// --- MBO quantity conservation (consumer, full_book) ---
 	"REF.EXEC_OVERFILL":              "TestExecOverfill (mbo_qty_test.go)",
 	"REF.FULLFILL_FLAG_DISAGREEMENT": "TestFullFillFlagDisagreement (mbo_qty_test.go)",
+	"REF.REDUCE_QTY_DECREASES":       "TestOrderReduceAppliesToTheBook, TestOrderReduceNotADecrease (mbo_reduce_test.go)",
 	"BATCH.ATOMICITY_CONSISTENCY":    "TestBatchAtomicityConsistency (mbo_qty_test.go)",
 
 	// --- MBO price-bound (consumer, refdata) ---

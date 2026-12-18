@@ -114,8 +114,9 @@ var ruleDocs = map[string]RuleDoc{
 	// --- MBO referential integrity (live order-id set) ---
 	"REF.EXEC_DANGLING_ORDER":     {"OrderExecute references an order currently live on the book."},
 	"REF.CANCEL_DANGLING_ORDER":   {"OrderCancel references an order currently live on the book."},
+	"REF.REDUCE_DANGLING_ORDER":   {"OrderReduce references an order currently live on the book."},
 	"REF.DUPLICATE_LIVE_ORDERADD": {"OrderAdd does not reuse a currently-live Order ID."},
-	"REF.OPERATION_AFTER_REMOVAL": {"No execute or cancel arrives after an order was removed (full-fill or cancel)."},
+	"REF.OPERATION_AFTER_REMOVAL": {"No execute, cancel or reduce arrives after an order was removed (full-fill or cancel)."},
 	"REF.SIDE_PRICE_CONSISTENCY":  {"An execute's Aggressor Side is consistent with the resting order's Side."},
 	"FIELD.SOURCE_ID_CONSISTENCY": {"A live order's Source ID stays stable across its lifecycle."},
 	"TRADE.EXEC_GROUPING":         {"A Trade with a non-zero Trade ID has at least one matching OrderExecute."},
@@ -123,6 +124,7 @@ var ruleDocs = map[string]RuleDoc{
 	// --- MBO quantity conservation (full book) ---
 	"REF.EXEC_OVERFILL":              {"Execute Quantity ≤ resting remaining; cumulative fills ≤ entry quantity (hidden orders exempt)."},
 	"REF.FULLFILL_FLAG_DISAGREEMENT": {"An execute with the full-fill flag takes remaining quantity to exactly zero (hidden exempt). An execute to zero without the flag leaves the order for its OrderCancel."},
+	"REF.REDUCE_QTY_DECREASES":       {"OrderReduce New Quantity is less than the order's remaining quantity (hidden exempt); an increase is OrderCancel then OrderAdd."},
 	"FIELD.ORDERADD_PRICE_BOUND":     {"OrderAdd.Price respects the instrument's Price Bound (e.g. [0,1] for binary outcomes)."},
 	"REF.EXEC_PRICE_BOUND":           {"OrderExecute.Exec Price respects the instrument's Price Bound."},
 	"BATCH.ATOMICITY_CONSISTENCY":    {"At each BatchBoundary the reconstructed book has no negative-remaining or orphaned orders."},

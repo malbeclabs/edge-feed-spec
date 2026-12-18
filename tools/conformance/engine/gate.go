@@ -532,28 +532,43 @@ func (e *Engine) snapPortBound(ch uint8) bool {
 // earlier version required instanceGapless, which stays false for the rest of the
 // era after one gap: one lost datagram stopped these rules on every instrument
 // for days (malbeclabs/edge-feed-spec#131).
-func (e *Engine) gateConsumer(ch uint8, instrID uint32, perInstrSeq uint32) bool {
+//
+// When the gate is closed, the second result is the core.Reason* that names the
+// condition that closed it. A rule that reports a denominator gives this reason
+// with its Unverifiable.
+func (e *Engine) gateConsumer(ch uint8, instrID uint32, perInstrSeq uint32) (bool, string) {
 	// Condition 1: refdata ready and instrument known.
 	if e.refdata == nil {
-		return false
+		return false, core.ReasonColdStart
 	}
 	_, ok := e.refdata.defInfoFor(ch, instrID)
 	if !ok {
-		return false
+		return false, core.ReasonColdStart
 	}
 	// Conditions 2 + 3: per-instrument history is trusted and gapless to this message.
 	t := e.mbo.tracker(ch, instrID)
 	if t.lastInstrSeq == nil {
 		// No prior delta seen for this instrument — cannot verify.
-		return false
+		return false, core.ReasonColdStart
 	}
 	if !t.bookTrusted {
 		// History has a prior gap (or cold-started mid-stream): book may be incomplete.
-		return false
+		if t.seeded {
+			return false, core.ReasonUntrusted
+		}
+		return false, core.ReasonColdStart
 	}
 	// Condition 3: there is no per-instrument seq gap: a missing delta could have
 	// added the order.
-	return perInstrSeq == *t.lastInstrSeq+1
+	switch last := *t.lastInstrSeq; {
+	case perInstrSeq == last+1:
+		return true, ""
+	case perInstrSeq > last+1:
+		return false, core.ReasonLoss
+	default:
+		// A duplicate or a late delta (perInstrSeq <= last).
+		return false, core.ReasonReorder
+	}
 }
 
 // syncMktdataGaps makes every book of the instance in front of the engine
@@ -750,10 +765,12 @@ func (e *Engine) checkMBO(f *wire.Frame, ch uint8, corrupt bool) {
 
 	for _, m := range f.Messages {
 		switch m.Type {
-		case wire.TypeOrderAdd, wire.TypeOrderCancel, wire.TypeOrderExecute:
+		case wire.TypeOrderAdd, wire.TypeOrderCancel, wire.TypeOrderExecute, wire.TypeOrderReduce:
 			// Skip tracker mutation when the message length is non-canonical:
 			// MSG.LENGTH_PER_TYPE already fired, and body reads would return
-			// zero/garbage, corrupting tracker state.
+			// zero/garbage, corrupting tracker state. At schema 1 an OrderReduce
+			// has no canonical length (expectedMsgLen is 0): it is an unknown type
+			// there, and it is skipped.
 			if m.Length != expectedMsgLen(e.cfg.Feed, f.Header.SchemaVersion, m.Type) {
 				continue
 			}
@@ -762,12 +779,12 @@ func (e *Engine) checkMBO(f *wire.Frame, ch uint8, corrupt bool) {
 			// Evaluate gateConsumer BEFORE applyDeltaSeq advances lastInstrSeq.
 			// gateConsumer requires perSeq == lastInstrSeq+1 (no gap) to return true;
 			// once applyDeltaSeq runs, lastInstrSeq == perSeq so we'd lose that info.
-			gated := e.gateConsumer(ch, instrID, perSeq)
+			gated, why := e.gateConsumer(ch, instrID, perSeq)
 			e.applyDeltaSeq(ch, instrID, perSeq, frameSeq, m)
 			bk := e.mbo.book.book(ch, instrID)
 			lo, found := bk.live[deltaOrderID(m)]
 			// Referential-integrity checks (Task 20).
-			e.checkMBORef(ch, instrID, gated, frameSeq, m)
+			e.checkMBORef(ch, instrID, gated, why, frameSeq, m)
 			// Log the delta, and the order it found in the book, so that a snapshot
 			// group can seed or audit the book after the book moved past the
 			// group's Last Instrument Seq. Without a snapshot port no group reads
@@ -2007,9 +2024,11 @@ func (e *Engine) snapTrack(ch uint8, instrID uint32, anchorSeq uint64, snapID ui
 // --- Task 20: MBO referential-integrity checks ---
 
 // checkMBORef dispatches per-message referential checks for OrderAdd, OrderCancel,
-// and OrderExecute messages.  gated is the pre-computed gateConsumer result
-// (true = gapless history, anomalies are Violations; false = Unverifiable).
-func (e *Engine) checkMBORef(ch uint8, instrID uint32, gated bool, frameSeq uint64, m wire.Message) {
+// OrderExecute and OrderReduce messages. gated is the pre-computed gateConsumer
+// result (true = gapless history, anomalies are Violations; false =
+// Unverifiable), and why is the reason gateConsumer gives when gated is
+// false.
+func (e *Engine) checkMBORef(ch uint8, instrID uint32, gated bool, why string, frameSeq uint64, m wire.Message) {
 	bk := e.mbo.book.book(ch, instrID)
 
 	switch m.Type {
@@ -2019,6 +2038,8 @@ func (e *Engine) checkMBORef(ch uint8, instrID uint32, gated bool, frameSeq uint
 		e.checkOrderCancel(ch, instrID, gated, frameSeq, m, bk)
 	case wire.TypeOrderExecute:
 		e.checkOrderExecute(ch, instrID, gated, frameSeq, m, bk)
+	case wire.TypeOrderReduce:
+		e.checkOrderReduce(ch, instrID, gated, why, frameSeq, m, bk)
 	}
 
 	// Price-bound checks: gated only on refdata ready (not per-instrument gapless).
@@ -2084,6 +2105,20 @@ func (e *Engine) checkOrderCancel(ch uint8, instrID uint32, gated bool, frameSeq
 	// live) ensures visible live-order lifecycle is unaffected while preventing
 	// false REF.OPERATION_AFTER_REMOVAL and REF.CANCEL_DANGLING_ORDER.
 	if bk.hiddenIDs.has(orderID) {
+		return
+	}
+
+	// An OrderReduce with New Quantity 0 took this order off the book
+	// (zeroReduced), and FIELD.QTY_POSITIVE reported it. The publisher can keep
+	// the order at zero until this cancel, so neither rule can decide, and the
+	// defect is not reported again.
+	if bk.zeroReduced.has(orderID) {
+		bk.zeroReduced.remove(orderID)
+		bk.removed.add(orderID)
+		detail := fmt.Sprintf("instrument %d: OrderCancel for order id %d, which an OrderReduce with New Quantity 0 "+
+			"took off the book (FIELD.QTY_POSITIVE reports it)", instrID, orderID)
+		e.unverified("REF.CANCEL_DANGLING_ORDER", core.ReasonSuperseded, core.PortMktData, frameSeq, ch, instrID, detail)
+		e.unverified("REF.OPERATION_AFTER_REMOVAL", core.ReasonSuperseded, core.PortMktData, frameSeq, ch, instrID, detail)
 		return
 	}
 
@@ -2189,6 +2224,16 @@ func (e *Engine) checkOrderExecute(ch uint8, instrID uint32, gated bool, frameSe
 		return
 	}
 
+	// An OrderReduce with New Quantity 0 took this order off the book
+	// (zeroReduced), and FIELD.QTY_POSITIVE reported it. The publisher can keep
+	// the order, so the defect is not reported again.
+	if bk.zeroReduced.has(orderID) {
+		e.unverified("REF.EXEC_DANGLING_ORDER", core.ReasonSuperseded, core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderExecute for order id %d, which an OrderReduce with New Quantity 0 "+
+				"took off the book (FIELD.QTY_POSITIVE reports it)", instrID, orderID))
+		return
+	}
+
 	// The ID can be in removed for a visible order and also belong to a later
 	// hidden order that hiddenIDs evicted. The book then cannot tell an operation
 	// on that hidden order from an operation after removal.
@@ -2213,7 +2258,125 @@ func (e *Engine) checkOrderExecute(ch uint8, instrID uint32, gated bool, frameSe
 		fmt.Sprintf("instrument %d: OrderExecute for unknown order id %d", instrID, orderID))
 }
 
-// unverifiedForgotten reports an execute or cancel on an order ID that is not
+// checkOrderReduce processes REF.REDUCE_DANGLING_ORDER, REF.REDUCE_QTY_DECREASES,
+// REF.OPERATION_AFTER_REMOVAL and FIELD.SOURCE_ID_CONSISTENCY for one
+// OrderReduce, and applies it to the book.
+//
+// market-by-order/spec.md, 0x15 OrderReduce: a subscriber sets the remaining
+// quantity to New Quantity. It discards an OrderReduce for an Order ID that it
+// does not have, or with a New Quantity that is not less than the remaining
+// quantity, because after a per-instrument gap these can occur. The book does
+// the same (applyOrderReduce). The rules grade these cases as the dangling rules
+// grade an execute or a cancel: a violation on a trusted, gapless history, and
+// unverifiable otherwise.
+//
+// REF.REDUCE_QTY_DECREASES reports each OrderReduce once: pass, violation,
+// unverifiable with the reason of the gate, unverifiable with reason superseded
+// when the order is not in the book (another rule reports that), or na for a
+// hidden order, whose Quantity is the visible tip only. New Quantity = 0 is
+// FIELD.QTY_POSITIVE's, a Tier-1 rule, and this rule does not report it again.
+func (e *Engine) checkOrderReduce(ch uint8, instrID uint32, gated bool, why string, frameSeq uint64, m wire.Message, bk *instrBook) {
+	const qtyRule = "REF.REDUCE_QTY_DECREASES"
+	orderID := orderReduceOrderID(m)
+	sourceID := orderReduceSourceID(m)
+	newQty := orderReduceNewQuantity(m)
+
+	if lo, live := bk.live[orderID]; live {
+		if sourceID != 0 && lo.sourceID != 0 && sourceID != lo.sourceID {
+			e.Emit("FIELD.SOURCE_ID_CONSISTENCY", statusFor(gated), core.PortMktData, frameSeq, ch, instrID,
+				fmt.Sprintf("instrument %d: OrderReduce source id %d != OrderAdd source id %d (order %d)",
+					instrID, sourceID, lo.sourceID, orderID), why)
+		}
+		err := bk.applyDelta(m)
+		switch {
+		case errors.Is(err, errReduceNotDecrease) && gated:
+			e.Emit(qtyRule, core.Violation, core.PortMktData, frameSeq, ch, instrID,
+				fmt.Sprintf("instrument %d: OrderReduce new quantity %d is not less than remaining quantity %d (order %d)",
+					instrID, newQty, lo.remaining, orderID))
+		case errors.Is(err, errReduceNotDecrease):
+			e.unverified(qtyRule, why, core.PortMktData, frameSeq, ch, instrID,
+				fmt.Sprintf("instrument %d: OrderReduce new quantity %d is not less than remaining quantity %d (order %d), "+
+					"and the gate is closed (%s), so the book cannot decide", instrID, newQty, lo.remaining, orderID, why))
+		case !gated:
+			e.unverified(qtyRule, why, core.PortMktData, frameSeq, ch, instrID,
+				fmt.Sprintf("instrument %d: OrderReduce new quantity %d is less than remaining quantity %d (order %d), "+
+					"but the gate is closed (%s), so the book cannot decide", instrID, newQty, lo.remaining, orderID, why))
+		default:
+			e.passed(qtyRule, core.PortMktData, frameSeq, ch, instrID,
+				fmt.Sprintf("instrument %d: OrderReduce new quantity %d is less than remaining quantity %d (order %d)",
+					instrID, newQty, lo.remaining, orderID))
+		}
+		return
+	}
+
+	// Hidden orders share ID slots and are not in the live set: no rule can
+	// decide. A hidden order's Quantity is only the visible tip, so the quantity
+	// rule does not apply to it.
+	if bk.hiddenIDs.has(orderID) {
+		e.inapplicable(qtyRule, core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderReduce for hidden order id %d, whose Quantity is the visible tip only", instrID, orderID))
+		return
+	}
+
+	// From here the order is not in the book. The rule that reports that decides
+	// the opportunity, and the quantity rule has nothing to compare.
+	superseded := func(what string) {
+		e.unverified(qtyRule, core.ReasonSuperseded, core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderReduce for order id %d, which %s, so there is no remaining quantity to compare",
+				instrID, orderID, what))
+	}
+
+	// An OrderReduce with New Quantity 0 took this order off the book
+	// (zeroReduced), and FIELD.QTY_POSITIVE reported it. The publisher can keep
+	// the order, so the defect is not reported again.
+	if bk.zeroReduced.has(orderID) {
+		e.unverified("REF.REDUCE_DANGLING_ORDER", core.ReasonSuperseded, core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderReduce for order id %d, which an OrderReduce with New Quantity 0 "+
+				"took off the book (FIELD.QTY_POSITIVE reports it)", instrID, orderID))
+		superseded("an OrderReduce with New Quantity 0 took off the book")
+		return
+	}
+
+	// The seed dropped this order at zero remaining, because a snapshot cannot
+	// carry it (seedDroppedZeros). The order can still be on the publisher's book,
+	// so the dangling and removal rules cannot decide, as for a cancel. New
+	// Quantity cannot be less than zero, so the quantity rule can.
+	if _, dropped := bk.seedDroppedZeros[orderID]; dropped {
+		detail := fmt.Sprintf("instrument %d: OrderReduce for order id %d, which an execute left at zero before "+
+			"the snapshot that seeded the book; a SnapshotOrder cannot carry an order at zero", instrID, orderID)
+		e.unverified("REF.REDUCE_DANGLING_ORDER", core.ReasonColdStart, core.PortMktData, frameSeq, ch, instrID, detail)
+		e.unverified("REF.OPERATION_AFTER_REMOVAL", core.ReasonColdStart, core.PortMktData, frameSeq, ch, instrID, detail)
+		e.Emit(qtyRule, statusFor(gated), core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderReduce new quantity %d for order id %d, which an execute left at zero remaining",
+				instrID, newQty, orderID), why)
+		return
+	}
+
+	if gated && bk.hiddenIDs.mayHaveEvicted(orderID) {
+		e.unverifiedForgotten("REF.REDUCE_DANGLING_ORDER", "OrderReduce", ch, instrID, frameSeq, orderID)
+		superseded("the book can have evicted from its removed or hidden window")
+		return
+	}
+
+	if bk.removed.has(orderID) {
+		e.Emit("REF.OPERATION_AFTER_REMOVAL", statusFor(gated), core.PortMktData, frameSeq, ch, instrID,
+			fmt.Sprintf("instrument %d: OrderReduce on already-removed order id %d", instrID, orderID), why)
+		superseded("left the book before it")
+		return
+	}
+
+	if gated && bk.mayHaveForgotten(orderID) {
+		e.unverifiedForgotten("REF.REDUCE_DANGLING_ORDER", "OrderReduce", ch, instrID, frameSeq, orderID)
+		superseded("the book can have evicted from its removed or hidden window")
+		return
+	}
+
+	e.Emit("REF.REDUCE_DANGLING_ORDER", statusFor(gated), core.PortMktData, frameSeq, ch, instrID,
+		fmt.Sprintf("instrument %d: OrderReduce for unknown order id %d", instrID, orderID), why)
+	superseded("is not in the book")
+}
+
+// unverifiedForgotten reports an execute, cancel or reduce on an order ID that is not
 // live, not hidden and not removed, where the removed or hidden window possibly
 // evicted the ID. The ID can be removed, hidden or never added, so neither
 // REF.OPERATION_AFTER_REMOVAL nor the dangling rule can decide. Both rules

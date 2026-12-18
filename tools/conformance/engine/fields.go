@@ -108,8 +108,10 @@ func instrResetNewAnchorSeq(m wire.Message) uint64 { return bodyU64LE(m, 8) }
 // spec offset 16 = Order ID (u64);         Body[12]
 // spec offset 24 = Timestamp (u64);        Body[20]
 // spec offset 32 = New Quantity (u64);     Body[28]
+func orderReduceSourceID(m wire.Message) uint16    { return bodyU16LE(m, 4) }
 func orderReduceFlags(m wire.Message) uint8        { return bodyU8(m, 6) }
 func orderReduceReserved(m wire.Message) uint8     { return bodyU8(m, 7) }
+func orderReduceOrderID(m wire.Message) uint64     { return bodyU64LE(m, 12) }
 func orderReduceNewQuantity(m wire.Message) uint64 { return bodyU64LE(m, 28) }
 
 // reducePositionLost is Reduce Flags bit 0: the matching engine moved the order

@@ -80,6 +80,7 @@ var Rules = []RuleMeta{
 	// --- MBO referential integrity (consumer, order_id_set) ---
 	{"REF.EXEC_DANGLING_ORDER", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.CANCEL_DANGLING_ORDER", Must, 2, StateMBOInstance, mboOnly, false},
+	{"REF.REDUCE_DANGLING_ORDER", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.DUPLICATE_LIVE_ORDERADD", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.OPERATION_AFTER_REMOVAL", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.SIDE_PRICE_CONSISTENCY", Should, 2, StateMBOInstance, mboOnly, false},
@@ -88,6 +89,7 @@ var Rules = []RuleMeta{
 	// --- MBO quantity conservation (consumer, full_book) ---
 	{"REF.EXEC_OVERFILL", Must, 2, StateMBOInstance, mboOnly, false},
 	{"REF.FULLFILL_FLAG_DISAGREEMENT", Must, 2, StateMBOInstance, mboOnly, false},
+	{"REF.REDUCE_QTY_DECREASES", Must, 2, StateMBOInstance, mboOnly, false},
 	{"BATCH.ATOMICITY_CONSISTENCY", Should, 2, StateMBOInstance, mboOnly, false},
 	// --- MBO price-bound (consumer, refdata) ---
 	{"FIELD.ORDERADD_PRICE_BOUND", Should, 2, StateRefdata, mboOnly, false},
@@ -199,6 +201,9 @@ var conditionalExec = map[string]struct{}{
 	// nothing to compare it with until the instrument has an earlier definition.
 	"STRIKE.PRESENCE_STABLE":   {},
 	"STRIKE.FIXED_STAYS_FIXED": {},
+	// OrderReduce quantity: each OrderReduce is one opportunity. The rule decides
+	// it only on a trusted book that holds the order.
+	"REF.REDUCE_QTY_DECREASES": {},
 }
 
 // ConditionalExec reports whether the rule's execution is conditional, and so
@@ -264,6 +269,8 @@ var seedGated = map[string]struct{}{
 	"REF.EXEC_OVERFILL":              {},
 	"REF.FULLFILL_FLAG_DISAGREEMENT": {},
 	"REF.OPERATION_AFTER_REMOVAL":    {},
+	"REF.REDUCE_DANGLING_ORDER":      {},
+	"REF.REDUCE_QTY_DECREASES":       {},
 	"REF.SIDE_PRICE_CONSISTENCY":     {},
 	"TRADE.EXEC_GROUPING":            {},
 }

@@ -25,6 +25,9 @@ package engine
 //	OrderCancel → move from liveOrders → removedOrders
 //	OrderExecute (full-fill, ExecFlags bit0=1) → move from liveOrders → removedOrders
 //	OrderExecute (partial,   ExecFlags bit0=0) → leave in liveOrders, decrement remaining
+//	OrderReduce  (0 < New Quantity < remaining) → leave in liveOrders, remaining = New Quantity
+//	OrderReduce  (New Quantity = 0)            → move from liveOrders to zeroReduced
+//	OrderReduce  (New Quantity ≥ remaining)    → discard, as market-by-order/spec.md tells a subscriber
 //
 // An execute without the full-fill flag that leaves remaining at zero does not
 // remove the order. market-by-order/spec.md lets a subscriber remove it as a
@@ -38,8 +41,10 @@ package engine
 //
 //	REF.EXEC_DANGLING_ORDER       — execute on ID not in live or removed set
 //	REF.CANCEL_DANGLING_ORDER     — cancel  on ID not in live or removed set
+//	REF.REDUCE_DANGLING_ORDER     — reduce  on ID not in live or removed set
+//	REF.REDUCE_QTY_DECREASES      — reduce  with New Quantity not less than remaining
 //	REF.DUPLICATE_LIVE_ORDERADD   — add     on ID already in live set
-//	REF.OPERATION_AFTER_REMOVAL   — execute/cancel on ID in removed set
+//	REF.OPERATION_AFTER_REMOVAL   — execute/cancel/reduce on ID in removed set
 //	REF.SIDE_PRICE_CONSISTENCY    — aggressor side vs resting side mismatch
 //	FIELD.SOURCE_ID_CONSISTENCY   — source ID drift across lifecycle
 //
@@ -123,6 +128,10 @@ var (
 	// execQty != remaining for a non-hidden resting order
 	// (maps to REF.FULLFILL_FLAG_DISAGREEMENT).
 	errFullFillDisagree = errors.New("full-fill flag set but exec qty != remaining")
+
+	// errReduceNotDecrease is returned by applyOrderReduce when New Quantity is
+	// not less than the remaining quantity (maps to REF.REDUCE_QTY_DECREASES).
+	errReduceNotDecrease = errors.New("reduce new qty not less than remaining")
 )
 
 // liveOrder holds the per-order metadata stored when an OrderAdd is processed.
@@ -176,6 +185,14 @@ type instrBook struct {
 	// between an execute to zero and its OrderCancel leaves the order out. The
 	// publisher's cancel of such an order is not dangling (checkOrderCancel).
 	seedDroppedZeros map[uint64]struct{}
+	// zeroReduced holds the IDs of orders that an OrderReduce with New Quantity
+	// 0 took off the book. That OrderReduce is a defect, which FIELD.QTY_POSITIVE
+	// reports. The book does not keep the order at zero, because then each later
+	// BatchBoundary and a reuse of the ID would report the same defect again. The
+	// publisher's later cancel, execute or reduce of such an order is not
+	// dangling (checkOrderCancel, checkOrderExecute, checkOrderReduce). It keeps
+	// the most recent maxRemovedIDs IDs.
+	zeroReduced *idWindow
 }
 
 func newInstrBook() *instrBook {
@@ -184,6 +201,7 @@ func newInstrBook() *instrBook {
 		removed:      newIDWindow(maxRemovedIDs),
 		hiddenIDs:    newIDWindow(maxHiddenIDs),
 		execTradeIDs: newIDWindow(maxExecTradeIDs),
+		zeroReduced:  newIDWindow(maxRemovedIDs),
 	}
 }
 
@@ -215,6 +233,7 @@ func (bk *instrBook) applyOrderAddFull(orderID uint64, sourceID uint16, side uin
 		bk.zeroed = append(bk.zeroed, orderID)
 	}
 	bk.removed.remove(orderID)
+	bk.zeroReduced.remove(orderID)
 	return nil
 }
 
@@ -301,6 +320,36 @@ func (bk *instrBook) applyOrderExecute(orderID uint64, execQty uint64, fullFill 
 	if lo.remaining == 0 {
 		bk.zeroed = append(bk.zeroed, orderID)
 	}
+	return nil
+}
+
+// applyOrderReduce sets the remaining quantity of a live order to newQty, as
+// market-by-order/spec.md, 0x15 OrderReduce, tells a subscriber. positionLost
+// is Reduce Flags bit 0. The book keeps no queue position, so it does not read
+// it.
+//
+// When newQty is not less than the remaining quantity, it changes nothing and
+// returns errReduceNotDecrease: the spec tells a subscriber to discard such a
+// message. A New Quantity of zero is a defect that FIELD.QTY_POSITIVE reports: a
+// decrease to zero is an OrderCancel. The book takes the order off and records
+// it in zeroReduced, so that the one defect gives one finding.
+//
+// An order that is not live changes nothing. The referential checks report it.
+func (bk *instrBook) applyOrderReduce(orderID uint64, newQty uint64, positionLost bool) error {
+	lo, live := bk.live[orderID]
+	if !live {
+		return nil
+	}
+	if newQty >= lo.remaining {
+		return errReduceNotDecrease
+	}
+	if newQty == 0 {
+		delete(bk.live, orderID)
+		bk.zeroReduced.add(orderID)
+		return nil
+	}
+	lo.remaining = newQty
+	bk.live[orderID] = lo
 	return nil
 }
 
@@ -396,8 +445,8 @@ func isFullFill(execFlags uint8) bool {
 	return execFlags&0x01 != 0
 }
 
-// applyDelta changes the book as one OrderAdd, OrderCancel or OrderExecute
-// changes it. checkMBORef applies each delta with it, and a seed or an audit
+// applyDelta changes the book as one OrderAdd, OrderCancel, OrderExecute or
+// OrderReduce changes it. checkMBORef applies each delta with it, and a seed or an audit
 // applies the logged deltas after a snapshot with it, so both change a book in
 // the same way.
 //
@@ -416,6 +465,9 @@ func (bk *instrBook) applyDelta(m wire.Message) error {
 			return nil
 		}
 		return bk.applyOrderExecute(id, orderExecuteExecQuantity(m), isFullFill(orderExecuteExecFlags(m)))
+	case wire.TypeOrderReduce:
+		return bk.applyOrderReduce(orderReduceOrderID(m), orderReduceNewQuantity(m),
+			orderReduceFlags(m)&reducePositionLost != 0)
 	}
 	return nil
 }
