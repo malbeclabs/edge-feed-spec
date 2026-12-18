@@ -89,6 +89,8 @@ const (
 	TypeOrderExecute  = 0x12
 	TypeBatchBoundary = 0x13
 	TypeInstrReset    = 0x14
+	// Market-by-order 3.6.0 added OrderReduce. No 1.x release defines it.
+	TypeOrderReduce   = 0x15
 	TypeSnapshotBegin = 0x20
 	TypeSnapshotOrder = 0x21
 	TypeSnapshotEnd   = 0x22

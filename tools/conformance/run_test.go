@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -542,6 +543,33 @@ func TestRunWithoutSnapshotPortReportsStarvedRules(t *testing.T) {
 	for _, r := range got.Rules {
 		if r.Counts["pass"] > 0 && na[r.RuleID] > 0 {
 			t.Errorf("%s is both na and passing, which cannot be true in the same run", r.RuleID)
+		}
+	}
+}
+
+// TestReportDeclarationFlags: an mbo run with no --expect-order-reduce pair
+// warns that every OrderReduce is a violation, and another feed warns that it
+// ignores the flag.
+func TestReportDeclarationFlags(t *testing.T) {
+	var set engine.Declarations
+	if err := set.Set("1:7"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		feed core.Feed
+		decl engine.Declarations
+		want string // "" is no warning
+	}{
+		{core.FeedMBO, engine.Declarations{}, "every OrderReduce as a must violation"},
+		{core.FeedMBO, set, ""},
+		{core.FeedTOB, set, "applies to the mbo feed only"},
+		{core.FeedTOB, engine.Declarations{}, ""},
+	} {
+		var buf bytes.Buffer
+		reportDeclarationFlags(&buf, engine.Config{Feed: tc.feed, ExpectOrderReduce: tc.decl})
+		got := buf.String()
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("feed %s, declared %v: got %q, want a warning with %q", tc.feed, tc.decl.Any(), got, tc.want)
 		}
 	}
 }

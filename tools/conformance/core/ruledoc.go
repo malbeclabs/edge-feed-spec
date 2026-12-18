@@ -94,12 +94,13 @@ var ruleDocs = map[string]RuleDoc{
 	"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT": {"Market-by-price: the ladder reconstructed from deltas matches the snapshot captured at the same Last Instrument Seq."},
 	"MBP.SNAP.CYCLE_PERIOD":                        {"Market-by-price: each instrument in the published set gets a periodic snapshot at least once per snapshot cycle period, on each channel instance (enabled by --expect-snapshot-cycle)."},
 	"MSG.RESERVED_TYPE_0X03_0X05":                  {"Reserved MBO type IDs 0x03 and 0x05 are never emitted."},
-	"RESERVED.FIELD_BITS_ZERO":                     {"Reserved flag bits and padding are zero (OrderAdd flags 5–7, Execute flags 2–7, named padding)."},
+	"MSG.ORDER_REDUCE_DECLARED":                    {"OrderReduce appears only on a (channel, Source ID) that the feed documentation declares (given by --expect-order-reduce); with the flag unset, every OrderReduce is a violation."},
+	"RESERVED.FIELD_BITS_ZERO":                     {"Reserved flag bits and padding are zero (OrderAdd flags 5–7, Execute flags 2–7, OrderReduce flags 1–7 and its Reserved byte, named padding)."},
 	"HEARTBEAT.CHANNEL_ID_MATCH":                   {"A Heartbeat's embedded Channel ID matches the frame header's Channel ID."},
 	"FIELD.SIDE_ENUM":                              {"OrderAdd.Side is 0 or 1."},
 	"FIELD.AGGRESSOR_SIDE_ENUM":                    {"OrderExecute/Trade Aggressor Side is 0, 1, or 2."},
 	"RESET.ANCHOR_SEQ_IS_CURRENT_FRAME":            {"InstrumentReset.NewAnchorSeq equals the carrying mktdata frame's own sequence number."},
-	"FIELD.QTY_POSITIVE":                           {"OrderAdd.Quantity is greater than zero."},
+	"FIELD.QTY_POSITIVE":                           {"OrderAdd Quantity and OrderReduce New Quantity are greater than zero."},
 	"SNAP.ORDER_STRUCT_VALID":                      {"SnapshotOrder fields are valid: Side 0/1, reserved Order Flags bits 5–7 zero, Quantity > 0."},
 
 	// --- MBO delta sequencing (counters) ---
@@ -114,8 +115,9 @@ var ruleDocs = map[string]RuleDoc{
 	// --- MBO referential integrity (live order-id set) ---
 	"REF.EXEC_DANGLING_ORDER":     {"OrderExecute references an order currently live on the book."},
 	"REF.CANCEL_DANGLING_ORDER":   {"OrderCancel references an order currently live on the book."},
+	"REF.REDUCE_DANGLING_ORDER":   {"OrderReduce references an order currently live on the book."},
 	"REF.DUPLICATE_LIVE_ORDERADD": {"OrderAdd does not reuse a currently-live Order ID."},
-	"REF.OPERATION_AFTER_REMOVAL": {"No execute or cancel arrives after an order was removed (full-fill or cancel)."},
+	"REF.OPERATION_AFTER_REMOVAL": {"No execute, cancel or reduce arrives after an order was removed (full-fill or cancel)."},
 	"REF.SIDE_PRICE_CONSISTENCY":  {"An execute's Aggressor Side is consistent with the resting order's Side."},
 	"FIELD.SOURCE_ID_CONSISTENCY": {"A live order's Source ID stays stable across its lifecycle."},
 	"TRADE.EXEC_GROUPING":         {"A Trade with a non-zero Trade ID has at least one matching OrderExecute."},
@@ -123,6 +125,7 @@ var ruleDocs = map[string]RuleDoc{
 	// --- MBO quantity conservation (full book) ---
 	"REF.EXEC_OVERFILL":              {"Execute Quantity ≤ resting remaining; cumulative fills ≤ entry quantity (hidden orders exempt)."},
 	"REF.FULLFILL_FLAG_DISAGREEMENT": {"An execute with the full-fill flag takes remaining quantity to exactly zero (hidden exempt). An execute to zero without the flag leaves the order for its OrderCancel."},
+	"REF.REDUCE_QTY_DECREASES":       {"OrderReduce New Quantity is less than the order's remaining quantity (hidden exempt); an increase is OrderCancel then OrderAdd."},
 	"FIELD.ORDERADD_PRICE_BOUND":     {"OrderAdd.Price respects the instrument's Price Bound (e.g. [0,1] for binary outcomes)."},
 	"REF.EXEC_PRICE_BOUND":           {"OrderExecute.Exec Price respects the instrument's Price Bound."},
 	"BATCH.ATOMICITY_CONSISTENCY":    {"At each BatchBoundary the reconstructed book has no negative-remaining or orphaned orders."},

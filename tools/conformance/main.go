@@ -52,6 +52,11 @@ func main() {
 	var expectSnapshotCycle snapshotCycleFlag
 	fs.Var(&expectSnapshotCycle, "expect-snapshot-cycle", "expected snapshot cycle period, slack included: one duration for every channel (11000ms), a period for each channel (1=15s,2=60s), or both (11000ms,2=60s); enables SNAP.CYCLE_PERIOD (mbo) and MBP.SNAP.CYCLE_PERIOD (mbp)")
 
+	// Declarations from the publisher's feed documentation (mbo). The wire does
+	// not carry them.
+	var expectOrderReduce engine.Declarations
+	fs.Var(&expectOrderReduce, "expect-order-reduce", "the (channel, Source ID) pairs whose feed documentation declares OrderReduce, as comma-separated CHANNEL:SOURCE_ID items (1:7,2:7); * in either half is every value, and a bare * is every pair; an empty value declares nothing. MSG.ORDER_REDUCE_DECLARED reports an OrderReduce on any other pair, and on every pair when the flag is unset or empty (mbo only)")
+
 	// Output
 	jsonReport := fs.String("json-report", "", "write JSON findings report to this path")
 	ruleReport := fs.String("rule-report", "", "write the rule report to this path: one entry per rule outcome and channel instance, with the sequence range of its evidence")
@@ -96,6 +101,7 @@ func main() {
 		ExpectSnapshotCycle:   expectSnapshotCycle.all,
 
 		ExpectSnapshotCycleByChannel: expectSnapshotCycle.byChannel,
+		ExpectOrderReduce:            expectOrderReduce,
 		SourceRegistry:               nil, // set in Run() from --source-registry or DefaultSourceRegistry
 	}
 
