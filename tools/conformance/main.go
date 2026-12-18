@@ -56,6 +56,8 @@ func main() {
 	// not carry them.
 	var expectOrderReduce engine.Declarations
 	fs.Var(&expectOrderReduce, "expect-order-reduce", "the (channel, Source ID) pairs whose feed documentation declares OrderReduce, as comma-separated CHANNEL:SOURCE_ID items (1:7,2:7); * in either half is every value, and a bare * is every pair; an empty value declares nothing. MSG.ORDER_REDUCE_DECLARED reports an OrderReduce on any other pair, and on every pair when the flag is unset or empty (mbo only)")
+	var expectQueuePosition engine.Declarations
+	fs.Var(&expectQueuePosition, "expect-queue-position", "the (channel, Source ID) pairs whose feed documentation declares queue position, in the form of --expect-order-reduce; enables SNAP.QUEUE_POSITION_MATCHES_DELTAS, which reports na for an instrument whose pair it does not name (mbo only)")
 
 	// Output
 	jsonReport := fs.String("json-report", "", "write JSON findings report to this path")
@@ -102,6 +104,7 @@ func main() {
 
 		ExpectSnapshotCycleByChannel: expectSnapshotCycle.byChannel,
 		ExpectOrderReduce:            expectOrderReduce,
+		ExpectQueuePosition:          expectQueuePosition,
 		SourceRegistry:               nil, // set in Run() from --source-registry or DefaultSourceRegistry
 	}
 

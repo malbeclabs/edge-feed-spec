@@ -144,6 +144,21 @@ type liveOrder struct {
 	remaining  uint64
 	orderFlags uint8
 	enterTS    uint64
+	// rank orders the queue at one side and one price: a lower rank is nearer
+	// the front. It is the book's own counter (instrBook.nextRank), not a
+	// value from the wire. An order gets a rank when it goes to the back of the
+	// queue: from an OrderAdd, from a SnapshotOrder in the sequence of the
+	// group, and from an OrderReduce with Reduce Flags bit 0 set. Only
+	// SNAP.QUEUE_POSITION_MATCHES_DELTAS reads it.
+	rank uint64
+	// groupRank is rank as the last snapshot group that the queue rule compared
+	// gave it, with the deltas after that group applied. A delta changes it as it
+	// changes rank. checkQueuePosition sets it from each group it compares.
+	groupRank uint64
+	// rankFromGroup is true when rank came from a snapshot group that disagreed
+	// with the deltas, and not from the deltas (checkQueuePosition). It is false
+	// again when a delta gives the order a new rank.
+	rankFromGroup bool
 }
 
 // restingOrder is the read-only view returned by instrBook.Orders().
@@ -176,6 +191,9 @@ type instrBook struct {
 	// at zero remaining. Only those two can, so BATCH.ATOMICITY_CONSISTENCY reads
 	// these IDs at a BatchBoundary instead of every live order of every book.
 	zeroed []uint64
+	// nextRank is the rank that the next order to go to the back of a queue gets
+	// (liveOrder.rank).
+	nextRank uint64
 	// log holds the deltas this book applied in per-instrument seq order, so
 	// that a snapshot group can seed or audit the book after the book moved past
 	// the group's Last Instrument Seq (see deltaLog).
@@ -221,6 +239,7 @@ func (bk *instrBook) applyOrderAddFull(orderID uint64, sourceID uint16, side uin
 		bk.hiddenIDs.add(orderID)
 		return nil
 	}
+	r := bk.takeRank()
 	bk.live[orderID] = liveOrder{
 		side:       side,
 		sourceID:   sourceID,
@@ -228,6 +247,8 @@ func (bk *instrBook) applyOrderAddFull(orderID uint64, sourceID uint16, side uin
 		remaining:  qty,
 		orderFlags: orderFlags,
 		enterTS:    enterTS,
+		rank:       r,
+		groupRank:  r,
 	}
 	if qty == 0 {
 		bk.zeroed = append(bk.zeroed, orderID)
@@ -237,17 +258,35 @@ func (bk *instrBook) applyOrderAddFull(orderID uint64, sourceID uint16, side uin
 	return nil
 }
 
+// takeRank returns the rank of an order that goes to the back of its queue now.
+func (bk *instrBook) takeRank() uint64 {
+	r := bk.nextRank
+	bk.nextRank++
+	return r
+}
+
 // seed replaces the live set with the orders of a complete snapshot group, as a
 // subscriber builds its book in market-by-order/spec.md, Cold Start step 5. A
 // snapshot carries no Source ID, so a seeded order has Source ID 0, which
 // FIELD.SOURCE_ID_CONSISTENCY reads as unknown. The removed, hidden and Trade ID
 // windows stay: they record what the deltas did, and the snapshot does not
 // contradict that.
-func (bk *instrBook) seed(orders map[uint64]snapOrderRecord) {
+//
+// seq is the Order IDs of the group in the sequence the subscriber received
+// them. The orders go into the book in that sequence, so each gets the queue
+// position that market-by-order/spec.md, Steady State, gives it on a feed that
+// declares queue position. A nil seq inserts in Order ID sequence.
+func (bk *instrBook) seed(orders map[uint64]snapOrderRecord, seq []uint64) {
 	clear(bk.live)
 	bk.zeroed = bk.zeroed[:0]
-	for _, id := range slices.Sorted(maps.Keys(orders)) {
-		o := orders[id]
+	if seq == nil {
+		seq = slices.Sorted(maps.Keys(orders))
+	}
+	for _, id := range seq {
+		o, ok := orders[id]
+		if !ok {
+			continue
+		}
 		_ = bk.applyOrderAddFull(id, 0, o.side, o.price, o.qty, o.orderFlags, o.enterTS)
 	}
 }
@@ -325,8 +364,8 @@ func (bk *instrBook) applyOrderExecute(orderID uint64, execQty uint64, fullFill 
 
 // applyOrderReduce sets the remaining quantity of a live order to newQty, as
 // market-by-order/spec.md, 0x15 OrderReduce, tells a subscriber. positionLost
-// is Reduce Flags bit 0. The book keeps no queue position, so it does not read
-// it.
+// is Reduce Flags bit 0: the order goes to the back of the queue at its price,
+// so it gets a new rank. With the bit clear the order keeps its rank.
 //
 // When newQty is not less than the remaining quantity, it changes nothing and
 // returns errReduceNotDecrease: the spec tells a subscriber to discard such a
@@ -349,6 +388,11 @@ func (bk *instrBook) applyOrderReduce(orderID uint64, newQty uint64, positionLos
 		return nil
 	}
 	lo.remaining = newQty
+	if positionLost {
+		lo.rank = bk.takeRank()
+		lo.groupRank = lo.rank
+		lo.rankFromGroup = false
+	}
 	bk.live[orderID] = lo
 	return nil
 }
@@ -483,7 +527,9 @@ func (bk *instrBook) applyDelta(m wire.Message) error {
 //
 // An order the book holds at zero remaining, which the snapshot does not hold, is
 // recorded in seedDroppedZeros: its cancel can follow the seed.
-func (bk *instrBook) seedAndReplay(orders map[uint64]snapOrderRecord, k uint32, log *deltaLog) {
+//
+// seq is the sequence of the group's SnapshotOrder messages (see seed).
+func (bk *instrBook) seedAndReplay(orders map[uint64]snapOrderRecord, seq []uint64, k uint32, log *deltaLog) {
 	clear(bk.seedDroppedZeros)
 	for id, lo := range bk.live {
 		if _, inSnap := orders[id]; !inSnap && lo.remaining == 0 && !isHidden(lo.orderFlags) {
@@ -493,7 +539,7 @@ func (bk *instrBook) seedAndReplay(orders map[uint64]snapOrderRecord, k uint32, 
 			bk.seedDroppedZeros[id] = struct{}{}
 		}
 	}
-	bk.seed(orders)
+	bk.seed(orders, seq)
 	log.eachAfter(k, func(d *loggedDelta) {
 		m := d.message()
 		lo, found := bk.live[deltaOrderID(m)]

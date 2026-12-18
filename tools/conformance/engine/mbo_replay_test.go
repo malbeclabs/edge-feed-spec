@@ -143,7 +143,7 @@ func TestSeedAndReplay(t *testing.T) {
 	l.record(14, deltaMsg(t, buildOrderExecuteWithQty(instCh, instInstr, 14, 9, 0, 1)), true, liveOrder{}) // not live: no change
 
 	bk := newInstrBook()
-	bk.seedAndReplay(map[uint64]snapOrderRecord{1: {qty: 10}, 3: {qty: 5}}, 10, &l)
+	bk.seedAndReplay(map[uint64]snapOrderRecord{1: {qty: 10}, 3: {qty: 5}}, nil, 10, &l)
 	got := bk.Orders()
 	if ids := slices.Sorted(maps.Keys(got)); !slices.Equal(ids, []uint64{1, 2}) {
 		t.Fatalf("live orders %v, want [1 2]", ids)

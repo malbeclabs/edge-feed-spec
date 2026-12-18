@@ -201,6 +201,14 @@ type openSnapshot struct {
 	orderIDs map[uint64]struct{}
 	// orders holds the full SnapshotOrder records collected for the oracle (Task 26).
 	orders map[uint64]snapOrderRecord
+	// orderSeq holds the Order IDs of orders in the sequence the group sent them:
+	// the snapshot-port Sequence Number of their datagrams, then their position in
+	// the datagram. On a feed that declares queue position, that sequence is the
+	// queue position at each side and price (market-by-order/spec.md, Queue
+	// Position, rule 1). Only the queue rule reads it, so it is kept only while
+	// --expect-queue-position names a pair; when it is nil, a seed inserts the
+	// orders in Order ID sequence.
+	orderSeq []uint64
 	// dirty is true if a snapshot-port seq gap was observed DURING this group
 	// (i.e. after this group's SnapshotBegin). Pre-group gaps do not set dirty.
 	dirty bool
@@ -1353,6 +1361,9 @@ func (e *Engine) handleSnapOrder(m wire.Message, ch uint8, snapPortSeq uint64) {
 			price:      price,
 			qty:        qty,
 		}
+		if e.cfg.ExpectQueuePosition.Any() {
+			open.orderSeq = append(open.orderSeq, orderID)
+		}
 	}
 	open.received++
 
@@ -1478,7 +1489,11 @@ func (e *Engine) handleSnapEnd(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// Task 26: snapshot-vs-delta reconstruction oracle.
 	// Run AFTER onSnapGroupComplete (which may clear awaitingRecovery) so that
 	// the oracle sees correct tracker state. Pass the full snapshot record.
-	e.runOracleForGroup(ch, open, snapPortSeq)
+	oracle := e.runOracleForGroup(ch, open, snapPortSeq)
+
+	// The queue position oracle compares the same book on the same gates, so it
+	// reads the book oracle's outcome. Before the seed, which replaces the ranks.
+	e.checkQueuePosition(ch, open, snapPortSeq, oracle)
 
 	// Seed an untrusted book from the group. After the oracle, so that the oracle
 	// never compares a book with the snapshot it was seeded from.
@@ -1574,7 +1589,7 @@ func (e *Engine) seedBookFromSnapshot(ch uint8, snap *openSnapshot) {
 		dt.lastInstrSeq = &k
 	}
 	bk := e.mbo.book.book(ch, snap.instrID)
-	bk.seedAndReplay(snap.orders, snap.lastInstrSeqK, &bk.log)
+	bk.seedAndReplay(snap.orders, snap.orderSeq, snap.lastInstrSeqK, &bk.log)
 	dt.bookTrusted = true
 	dt.seeded = true
 	dt.bookCorruptedByDup = false

@@ -28,6 +28,9 @@ services:
       # The (channel, Source ID) pairs whose feed documentation declares
       # OrderReduce. Empty declares none: every OrderReduce is then a violation.
       - "--expect-order-reduce=${DZ_MBO_EXPECT_ORDER_REDUCE:-}"
+      # The (channel, Source ID) pairs whose feed documentation declares queue
+      # position. Empty declares none: SNAP.QUEUE_POSITION_MATCHES_DELTAS is off.
+      - "--expect-queue-position=${DZ_MBO_EXPECT_QUEUE_POSITION:-}"
       # 9094 is hard-coded to match prometheus/prometheus.yml's scrape target —
       # one source of truth, not an env override that would silently desync it.
       - "--metrics-addr=127.0.0.1:9094"

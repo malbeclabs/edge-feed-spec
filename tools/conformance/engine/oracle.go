@@ -83,7 +83,10 @@ type oracleDiff struct {
 // `checks_total{rule_id="SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"}` used to stay
 // empty however many groups this oracle skipped. A denominator an operator cannot
 // join to the rule it belongs to is not a denominator (see engine/denominator.go).
-func (e *Engine) unverifiable(key instrTrackerKey, snapPortSeq uint64, reason, detail string) {
+//
+// It returns the outcome for the queue position oracle, which reads the same
+// gates (checkQueuePosition).
+func (e *Engine) unverifiable(key instrTrackerKey, snapPortSeq uint64, reason, detail string) bookOracleOutcome {
 	// Reset suspect state so that unverifiable cycles break consecutive runs.
 	// Without this, a run of: mismatch(count=1) → unverifiable → mismatch with
 	// same sig would increment count to 2 and fire confirmation despite the gap.
@@ -91,13 +94,30 @@ func (e *Engine) unverifiable(key instrTrackerKey, snapPortSeq uint64, reason, d
 	e.rep.SnapshotAudit("unverifiable")
 	e.unverified("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", reason, core.PortSnapshot, snapPortSeq,
 		key.channelID, key.instrumentID, detail)
+	return bookOracleOutcome{reason: reason, detail: detail}
+}
+
+// bookOracleOutcome is what runOracleForGroup did with one snapshot group. compared
+// is true when it compared the delta book with the snapshot. Then diffs is the
+// number of orders that differ. Otherwise reason and detail say why it did not
+// compare.
+type bookOracleOutcome struct {
+	compared bool
+	diffs    int
+	reason   string
+	detail   string
+	// snapBook is the book that the group and the logged deltas after its K
+	// make, seeded in the sequence of the group's SnapshotOrder messages. It is
+	// nil when the oracle did not replay, because the delta book is at K.
+	snapBook *instrBook
 }
 
 // runOracleForGroup is called from handleSnapEnd after onSnapGroupComplete for
-// each well-formed snapshot group. It performs the as-of-K diff.
-func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uint64) {
+// each well-formed snapshot group. It performs the as-of-K diff, and returns
+// its outcome.
+func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uint64) (out bookOracleOutcome) {
 	if e.mbo == nil {
-		return
+		return bookOracleOutcome{reason: core.ReasonColdStart, detail: "no market-by-order state"}
 	}
 	instrID := snap.instrID
 	key := instrTrackerKey{ch, instrID}
@@ -108,7 +128,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// TOTAL_ORDERS_COUNT_MATCH), the snapshot book may be malformed. Diffing it
 	// against the delta book could produce false-positive mismatches.
 	if snap.structuralViolation {
-		e.unverifiable(key, snapPortSeq, core.ReasonSuperseded,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonSuperseded,
 			"snapshot group is structurally invalid; the group's own finding names the defect")
 		return
 	}
@@ -119,11 +139,11 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// replicate its logic without the perSeq == lastInstrSeq+1 check (handled by
 	// gate 2 below).
 	if e.refdata == nil {
-		e.unverifiable(key, snapPortSeq, core.ReasonColdStart, "no reference data received yet")
+		out = e.unverifiable(key, snapPortSeq, core.ReasonColdStart, "no reference data received yet")
 		return
 	}
 	if _, ok := e.refdata.defInfoFor(ch, instrID); !ok {
-		e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
 			fmt.Sprintf("instrument %d not yet known to channel %d's reference data", instrID, ch))
 		return
 	}
@@ -134,7 +154,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 		// is an instrument adopting its first snapshot baseline: cold_start, the
 		// routine reason, and not untrusted.
 		if ok, _ := e.seedPlan(ch, snap); ok {
-			e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
+			out = e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
 				fmt.Sprintf("instrument %d: this snapshot group seeds the book, so there is no book to compare it with", instrID))
 			return
 		}
@@ -143,13 +163,13 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 		// check reads not being established yet, which is cold_start and routine, and
 		// not a fault upstream.
 		if !dt.seeded {
-			e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
+			out = e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
 				fmt.Sprintf("instrument %d: no snapshot group has seeded the book yet, so there is no book to compare", instrID))
 			return
 		}
 		// The book was seeded, and a gap cleared its trust: a per-instrument gap
 		// (applyDeltaSeq) or a gap in the mktdata series (syncMktdataGaps).
-		e.unverifiable(key, snapPortSeq, core.ReasonUntrusted,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonUntrusted,
 			fmt.Sprintf("instrument %d: a gap cleared the trust of the book a snapshot seeded, in its per-instrument seq or in the mktdata series", instrID))
 		return
 	}
@@ -159,7 +179,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 		// to the as-of-K state (replayed deltas mutated it without advancing
 		// lastInstrSeq). Diffing such a book against the snapshot could produce
 		// false-positive mismatches. Emit "unverifiable" instead.
-		e.unverifiable(key, snapPortSeq, core.ReasonReorder,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonReorder,
 			fmt.Sprintf("instrument %d: a late or duplicate delta mutated the book without advancing its seq", instrID))
 		return
 	}
@@ -168,7 +188,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// reset is lost, the group can close before a later datagram reveals the gap.
 	// Comparing then would grade the book from before the reset.
 	if !e.mbo.highestMktdataSeqSet || snap.anchorSeq > e.mbo.highestMktdataSeq {
-		e.unverifiable(key, snapPortSeq, core.ReasonPending,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonPending,
 			fmt.Sprintf("instrument %d: the mktdata series has not reached the group's Anchor Seq %d", instrID, snap.anchorSeq))
 		return
 	}
@@ -178,20 +198,20 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// book with those deltas applied (see deltaLog).
 	K := snap.lastInstrSeqK
 	if dt.lastInstrSeq == nil {
-		e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonColdStart,
 			fmt.Sprintf("instrument %d: no delta seen yet, so there is no book to compare", instrID))
 		return
 	}
 	last := *dt.lastInstrSeq
 	bk := e.mbo.book.book(ch, instrID)
 	if last < K {
-		e.unverifiable(key, snapPortSeq, core.ReasonPending,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonPending,
 			fmt.Sprintf("instrument %d: book is at per-instrument seq %d, behind the snapshot taken at %d",
 				instrID, last, K))
 		return
 	}
 	if !bk.log.covers(K, last) {
-		e.unverifiable(key, snapPortSeq, core.ReasonPending,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonPending,
 			fmt.Sprintf("instrument %d: book is at per-instrument seq %d, the snapshot was taken at %d, "+
 				"and the delta log does not hold every delta between them", instrID, last, K))
 		return
@@ -201,7 +221,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// A dirty snapshot means we may have lost SnapshotOrder messages, so the
 	// snapshot book is incomplete. Never diff on a dirty group.
 	if snap.dirty {
-		e.unverifiable(key, snapPortSeq, core.ReasonLoss,
+		out = e.unverifiable(key, snapPortSeq, core.ReasonLoss,
 			"the snapshot port lost a frame during this group, so the snapshot book may be incomplete")
 		return
 	}
@@ -209,14 +229,16 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 	// --- Diff the two books ---
 	expected, at := snap.orders, fmt.Sprintf("at per-instrument seq %d", K)
 	var replayDiffs []oracleDiff
+	var snapBook *instrBook
 	if last > K {
-		expected, replayDiffs = replayedSnapshot(snap.orders, K, &bk.log)
+		expected, replayDiffs, snapBook = replayedSnapshot(snap.orders, snap.orderSeq, K, &bk.log)
 		at = fmt.Sprintf("at per-instrument seq %d (the snapshot at %d with the %d logged deltas after it)",
 			last, K, last-K)
 	}
 	deltaBook := bk.Orders() // snapshot copy
 	diffs := mergeReplayDiffs(diffBooks(expected, deltaBook), replayDiffs)
 
+	out = bookOracleOutcome{compared: true, diffs: len(diffs), snapBook: snapBook}
 	if len(diffs) == 0 {
 		// Books agree: clear any suspect state for this instrument.
 		delete(e.mbo.oracleSuspects, key)
@@ -286,6 +308,7 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 				"(%d of %d cycle(s) needed to confirm): %s",
 				instrID, at, suspect.count, confirmCycles, sig))
 	}
+	return out
 }
 
 // replayedSnapshot returns the book that a snapshot group taken at per-instrument
@@ -299,9 +322,13 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 // diffBooks: "extra_in_delta" when the delta book had the order and the snapshot
 // book did not, "missing_in_delta" for the reverse, and "fields" when both had it
 // with other fields.
-func replayedSnapshot(orders map[uint64]snapOrderRecord, k uint32, log *deltaLog) (map[uint64]snapOrderRecord, []oracleDiff) {
+//
+// seq is the sequence of the group's SnapshotOrder messages (see seed). The
+// scratch book that it returns last holds the queue ranks that the group and
+// the deltas give (checkQueuePosition).
+func replayedSnapshot(orders map[uint64]snapOrderRecord, seq []uint64, k uint32, log *deltaLog) (map[uint64]snapOrderRecord, []oracleDiff, *instrBook) {
 	scratch := newInstrBook()
-	scratch.seed(orders)
+	scratch.seed(orders, seq)
 	var diffs []oracleDiff
 	log.eachAfter(k, func(d *loggedDelta) {
 		m := d.message()
@@ -333,7 +360,7 @@ func replayedSnapshot(orders map[uint64]snapOrderRecord, k uint32, log *deltaLog
 	for id, lo := range scratch.live {
 		out[id] = snapOrderRecord{side: lo.side, orderFlags: lo.orderFlags, enterTS: lo.enterTS, price: lo.price, qty: lo.remaining}
 	}
-	return out, diffs
+	return out, diffs, scratch
 }
 
 // mergeReplayDiffs adds to diffs the replay diffs of orders that diffs does not
