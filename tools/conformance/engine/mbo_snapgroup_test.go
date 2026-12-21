@@ -365,6 +365,38 @@ func TestSnapGroupLossMergedSameIDIsUnverifiable(t *testing.T) {
 	}
 }
 
+// TestSnapGroupLossMergedAtSeqZeroIsUnverifiable: the same merge as
+// TestSnapGroupLossMergedSameIDIsUnverifiable, but group A's Begin is the
+// first frame of the snapshot series, at Sequence Number 0. The gap after it
+// must still taint the group.
+func TestSnapGroupLossMergedAtSeqZeroIsUnverifiable(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(12)
+	const instrA, instrB = uint32(312), uint32(313)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 2, snapID, 1), 0),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 2),
+		// Lost: seq 3 is the End of A, seq 4 is the Begin of B.
+		snapEntry(buildSnapOrderFull(ch, snapID, 3, 100), 5),
+		snapEntry(buildSnapOrderFull(ch, snapID, 4, 100), 6),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 7),
+	})
+
+	if hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Errorf("over-count of a merged group at Sequence Number 0 graded as a violation: %v",
+			findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH"))
+	}
+	if !hasUnverifiable(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH", core.ReasonLoss) {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Unverifiable (loss) for a merged group at Sequence Number 0")
+	}
+}
+
 // TestSnapGroupOverCountBeforeGapStaysViolation: the same merge, but group A
 // already carried more orders than its Total Orders before the gap. The orders of
 // B can only arrive after the gap, so that over-count is the publisher's.

@@ -221,7 +221,11 @@ type openSnapshot struct {
 	structuralViolation bool
 	// lastSnapPortSeq is the snapshot-port frame seq of the most-recent frame
 	// processed for this group. Used to detect intra-group gaps.
-	lastSnapPortSeq uint64
+	// lastSnapPortSeqSet says it holds a frame's seq. Sequence Number 0 is a
+	// real frame, the start of the snapshot series, so a zero value cannot
+	// mean "none" (mbpOpenGroup keeps the same flag).
+	lastSnapPortSeq    uint64
+	lastSnapPortSeqSet bool
 }
 
 // taint marks the group dirty. At the first taint it records the order count
@@ -1168,7 +1172,7 @@ func (e *Engine) checkMBOSnapshot(f *wire.Frame, ch uint8, snapPortSeq uint64) {
 	// the group's lastSnapPortSeq. This is more precise than the era-wide
 	// dirtyWindow: only gaps that occur DURING the group's lifetime (after its
 	// SnapshotBegin) set the dirty flag.
-	if open := e.mbo.openSnaps[ch]; open != nil && open.lastSnapPortSeq != 0 {
+	if open := e.mbo.openSnaps[ch]; open != nil && open.lastSnapPortSeqSet {
 		if snapPortSeq > open.lastSnapPortSeq+1 {
 			// Forward gap within the group.
 			open.taint()
@@ -1252,17 +1256,18 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// group. lastSnapPortSeq is seeded with snapPortSeq so subsequent frames
 	// can detect forward gaps within the group.
 	e.mbo.openSnaps[ch] = &openSnapshot{
-		instrID:         instrID,
-		snapshotID:      snapID,
-		anchorSeq:       anchorSeq,
-		total:           totalOrders,
-		received:        0,
-		lastInstrSeqK:   lastInstrSeq,
-		orderIDs:        make(map[uint64]struct{}),
-		orders:          make(map[uint64]snapOrderRecord),
-		dirty:           false,
-		captureEpoch:    e.curCaptureEpoch,
-		lastSnapPortSeq: snapPortSeq,
+		instrID:            instrID,
+		snapshotID:         snapID,
+		anchorSeq:          anchorSeq,
+		total:              totalOrders,
+		received:           0,
+		lastInstrSeqK:      lastInstrSeq,
+		orderIDs:           make(map[uint64]struct{}),
+		orders:             make(map[uint64]snapOrderRecord),
+		dirty:              false,
+		captureEpoch:       e.curCaptureEpoch,
+		lastSnapPortSeq:    snapPortSeq,
+		lastSnapPortSeqSet: true,
 	}
 }
 
