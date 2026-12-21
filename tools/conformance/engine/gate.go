@@ -226,6 +226,13 @@ type openSnapshot struct {
 	// mean "none" (mbpOpenGroup keeps the same flag).
 	lastSnapPortSeq    uint64
 	lastSnapPortSeqSet bool
+	// resetDiscarded is true when an InstrumentReset of the group's instrument
+	// arrived while the group was open, with a New Anchor Seq after the group's
+	// Anchor Seq. Subscriber step 1 discards the group, but the publisher can
+	// complete it (option a) or stop it (option b). The engine keeps the group
+	// open and grades its structure. The group does not seed the book, does not
+	// count as a snapshot of the instrument, and the oracle does not compare it.
+	resetDiscarded bool
 }
 
 // taint marks the group dirty. At the first taint it records the order count
@@ -475,9 +482,24 @@ func (s *mboState) onInstrumentReset(ch uint8, instrID uint32, newAnchorSeq, fra
 	// prior mismatch suspect is stale and must not carry over to the new lifecycle.
 	// A stale count could confirm a divergence across book lifecycles (false positive).
 	delete(s.oracleSuspects, key)
-	// Discard any open snapshot group for this channel: the instrument reset
-	// invalidates any in-progress group.
-	delete(s.openSnaps, ch)
+	// The open snapshot group of the channel stays open. The reset uses the
+	// mktdata port and the group uses the snapshot port, so the engine can read
+	// the reset before the rest of a group that the publisher sent first
+	// (malbeclabs/hyperliquid#745). Step 1 discards a group of this instrument
+	// only, and the publisher can complete that group.
+	if open := s.openSnaps[ch]; open != nil && open.instrID == instrID {
+		switch {
+		case open.anchorSeq < newAnchorSeq:
+			open.resetDiscarded = true
+		case open.anchorSeq == newAnchorSeq:
+			// The group is the recovery snapshot, and its SnapshotBegin arrived
+			// before the reset. Record its K, as snapTrack does for a recovery
+			// SnapshotBegin that arrives after the reset.
+			t := s.trackers[key]
+			t.recoveryK, t.recoveryKSet = open.lastInstrSeqK, true
+			t.pendingResetAnchorSet = false
+		}
+	}
 	// Clear the book for this instrument: its orders were all invalidated by the reset.
 	s.book.onInstrumentReset(ch, instrID)
 }
@@ -1259,20 +1281,34 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// Gate: prev.dirty is true if a snapshot-port seq gap was observed during the
 	// previous group's lifetime (set by the pre-frame gap check in checkMBOSnapshot).
 	if prev := e.mbo.openSnaps[ch]; prev != nil {
-		st := core.Violation
-		if prev.dirty {
-			st = core.Unverifiable
+		if prev.resetDiscarded {
+			e.unverified("SNAP.BEGIN_ORDER_END_GROUPING", core.ReasonTransition, core.PortSnapshot, snapPortSeq, ch, prev.instrID,
+				resetDiscardedNoEnd(prev, fmt.Sprintf("before SnapshotBegin (snapshot id %d)", snapID)))
+		} else {
+			st, reason := core.Violation, ""
+			switch {
+			case prev.dirty:
+				st = core.Unverifiable
+			case prev.instrID == instrID && e.mbo.highestMktdataSeqSet && anchorSeq > e.mbo.highestMktdataSeq &&
+				(!gaplessMkt || e.mktdataPending(ch)):
+				// A new group of the same instrument, anchored past the mktdata
+				// series read so far, can be the recovery snapshot of a reset that
+				// the engine has not read yet. That reset discards the open group,
+				// and the publisher can stop it (option b). The gate is the one
+				// SNAP.ANCHOR_IS_MKTDATA_SEQ uses.
+				st, reason = core.Unverifiable, core.ReasonReorder
+			}
+			e.Emit("SNAP.BEGIN_ORDER_END_GROUPING", st, core.PortSnapshot, snapPortSeq, ch, prev.instrID,
+				fmt.Sprintf("instrument %d: new SnapshotBegin (snapshot id %d) while previous group (snapshot id %d) still open",
+					instrID, snapID, prev.snapshotID), reason)
 		}
-		e.Emit("SNAP.BEGIN_ORDER_END_GROUPING", st, core.PortSnapshot, snapPortSeq, ch, prev.instrID,
-			fmt.Sprintf("instrument %d: new SnapshotBegin (snapshot id %d) while previous group (snapshot id %d) still open",
-				instrID, snapID, prev.snapshotID))
 	}
 
 	// Open a new group. The dirty flag tracks intra-group snapshot-port gaps
 	// (from this Begin's frame onward). Pre-group era gaps do not taint this
 	// group. lastSnapPortSeq is seeded with snapPortSeq so subsequent frames
 	// can detect forward gaps within the group.
-	e.mbo.openSnaps[ch] = &openSnapshot{
+	open := &openSnapshot{
 		instrID:            instrID,
 		snapshotID:         snapID,
 		anchorSeq:          anchorSeq,
@@ -1286,6 +1322,18 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 		lastSnapPortSeq:    snapPortSeq,
 		lastSnapPortSeqSet: true,
 	}
+	// A group anchored before a reset that the engine already read shows the book
+	// that the reset discards. The reset can overtake the whole group, its
+	// SnapshotBegin included, because the two use different ports. A shallow book
+	// puts the whole group in one datagram. Mark the group as onInstrumentReset
+	// marks a group that is open when the reset arrives. The instrument still
+	// waits for its recovery, so a publisher that sends none, or one with a wrong
+	// anchor below New Anchor Seq, fails RESET.SNAPSHOT_FOLLOWS.
+	if dt := e.mbo.trackers[instrTrackerKey{ch, instrID}]; dt != nil &&
+		dt.awaitingRecovery && anchorSeq < dt.awaitingRecoveryAnchor {
+		open.resetDiscarded = true
+	}
+	e.mbo.openSnaps[ch] = open
 }
 
 // handleSnapOrder processes a SnapshotOrder (0x21) message against the open group.
@@ -1514,6 +1562,16 @@ func (e *Engine) handleSnapEnd(m wire.Message, ch uint8, snapPortSeq uint64) {
 				fmt.Sprintf("instrument %d: received %d SnapshotOrders but TotalOrders=%d (under-count)",
 					open.instrID, open.received, open.total), reason)
 		}
+	}
+
+	// A reset discarded the group, so it shows a book that the reset discarded.
+	// The oracle reports it as unverifiable. The group does not seed the book, is
+	// not the recovery snapshot, and does not count as a snapshot of the
+	// instrument.
+	if open.resetDiscarded {
+		e.runOracleForGroup(ch, open, snapPortSeq)
+		delete(e.mbo.openSnaps, ch)
+		return
 	}
 
 	// SNAP.CYCLE_PERIOD: a group whose End names its own instrument completed a
@@ -1783,6 +1841,11 @@ func (e *Engine) flushInstanceOpenSnaps(s *mboState) {
 		if open == nil {
 			continue
 		}
+		if open.resetDiscarded {
+			e.unverified("SNAP.BEGIN_ORDER_END_GROUPING", core.ReasonTransition, core.PortSnapshot, open.lastSnapPortSeq, ch, open.instrID,
+				resetDiscardedNoEnd(open, "at end of run"))
+			continue
+		}
 		st := core.Violation
 		// The group's own flag catches a snapshot-port gap during its lifetime.
 		// It cannot catch the datagram the capture admits it never wrote: that
@@ -1798,6 +1861,15 @@ func (e *Engine) flushInstanceOpenSnaps(s *mboState) {
 				open.instrID, open.snapshotID))
 	}
 	clear(s.openSnaps)
+}
+
+// resetDiscardedNoEnd is the detail of the SNAP.BEGIN_ORDER_END_GROUPING
+// finding for a group that a reset discarded and that got no SnapshotEnd. The
+// publisher can stop such a group (option b), so the finding is unverifiable,
+// reason transition. when says where the engine stopped to wait for the End.
+func resetDiscardedNoEnd(open *openSnapshot, when string) string {
+	return fmt.Sprintf("instrument %d: snapshot id %d got no SnapshotEnd %s, and an InstrumentReset of the instrument discarded it: the publisher can stop that group",
+		open.instrID, open.snapshotID, when)
 }
 
 // checkResetSnapshotFollows emits RESET.SNAPSHOT_FOLLOWS for any instrument that

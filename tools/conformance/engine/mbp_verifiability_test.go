@@ -677,18 +677,24 @@ func TestMBPCaptureHeadOrphansAreUnverifiable(t *testing.T) {
 	}
 }
 
-// The other end, and why the head rule stops at the first Begin. An
-// `InstrumentReset` discards that instrument's open snapshot group (spec,
-// *Instrument Reset* step 1), so the group's tail belongs to nothing and is the
-// publisher's defect — malbeclabs/phoenix#163, which scored clean before this.
-// **A blanket forgive of orphans fails here**, while looking like success on both
-// preserved captures.
-func TestMBPPostResetGroupTailStaysAViolation(t *testing.T) {
-	tail := func(resetInstr uint32) []mbpStep {
+// The other end. An `InstrumentReset` discards the open snapshot group of its
+// instrument (spec, *Instrument Reset* step 1). The publisher can complete that
+// group (option a). The reset uses the mktdata port and the group the snapshot
+// port, so the engine can read the reset before the rest of a group that the
+// publisher sent first (malbeclabs/hyperliquid#745). The group keeps its tail:
+// the engine grades its structure, and the oracle does not compare it with the
+// ladder after the reset. **A blanket forgive of orphans still fails here:** an
+// orphan after the group closes is a violation (malbeclabs/phoenix#163).
+func TestMBPResetKeepsTheTailOfItsGroup(t *testing.T) {
+	const (
+		rule   = "MBP.SNAP.GROUP_STRUCTURE"
+		oracle = "MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT"
+	)
+	tail := func(resetInstr, total uint32) []mbpStep {
 		return []mbpStep{
 			// The group captures the book at mktdata 10. The reset comes after it, at
 			// mktdata 11, so it makes the group stale.
-			mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 10, 3, 7, 0, 0)),
+			mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 10, total, 7, 0, 0)),
 			mbpFrame(core.PortSnapshot, 1, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1000, 5, mbpClearSideBid)),
 			mbpFrame(core.PortMktData, 11, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(resetInstr, 11)),
 			mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1001, 5, mbpClearSideBid)),
@@ -696,16 +702,90 @@ func TestMBPPostResetGroupTailStaysAViolation(t *testing.T) {
 			mbpFrame(core.PortSnapshot, 4, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 10, 7)),
 		}
 	}
-
-	_, fs := runMBPSteps(t, tail(1))
-	if viol, _ := countByStatus(t, fs, "MBP.SNAP.GROUP_STRUCTURE"); viol != 3 {
-		t.Errorf("post-reset group tail: got %d Violation(s), want 3 (two levels and the End)", viol)
+	passes := func(fs []core.Finding) int {
+		n := 0
+		for _, f := range fs {
+			if f.RuleID == rule && f.Status == core.Pass {
+				n++
+			}
+		}
+		return n
 	}
 
-	// A reset for a *different* instrument discards nothing: step 1 is scoped to `I`.
-	_, other := runMBPSteps(t, tail(2))
-	if viol, unver := countByStatus(t, other, "MBP.SNAP.GROUP_STRUCTURE"); viol != 0 || unver != 0 {
+	_, fs := runMBPSteps(t, tail(1, 3))
+	if viol, unver := countByStatus(t, fs, rule); viol != 0 || unver != 0 || passes(fs) != 1 {
+		t.Errorf("group completed after its reset: got %d Violation / %d Unverifiable / %d Pass, want 0 / 0 / 1",
+			viol, unver, passes(fs))
+	}
+	if got := countByReason(fs, oracle, core.ReasonTransition); got != 1 {
+		t.Errorf("group completed after its reset: got %d %s transition finding(s), want 1", got, oracle)
+	}
+
+	// A reset of another instrument discards nothing: step 1 is scoped to `I`.
+	_, other := runMBPSteps(t, tail(2, 3))
+	if viol, unver := countByStatus(t, other, rule); viol != 0 || unver != 0 {
 		t.Errorf("another instrument's reset: got %d Violation / %d Unverifiable, want 0 / 0", viol, unver)
+	}
+	if got := countByReason(other, oracle, core.ReasonTransition); got != 0 {
+		t.Errorf("another instrument's reset: got %d %s transition finding(s), want 0", got, oracle)
+	}
+
+	// The discarded group still owes the level count that its SnapshotBegin
+	// declares.
+	_, under := runMBPSteps(t, tail(1, 4))
+	if viol, _ := countByStatus(t, under, rule); viol != 1 {
+		t.Errorf("discarded group with 3 of 4 levels: got %d Violation(s), want 1", viol)
+	}
+
+	// After the group closes, a level with no open SnapshotBegin is an orphan.
+	_, orphan := runMBPSteps(t, append(tail(1, 3),
+		mbpFrame(core.PortSnapshot, 5, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1003, 5, mbpClearSideBid))))
+	if viol, _ := countByStatus(t, orphan, rule); viol != 1 {
+		t.Errorf("orphan after the discarded group: got %d Violation(s), want 1", viol)
+	}
+}
+
+// The publisher can also stop the group of the instrument that it resets
+// (option b). The group then has no SnapshotEnd, and the next SnapshotBegin is
+// of another instrument. That is not an interleave.
+func TestMBPResetDiscardedGroupWithoutEndIsUnverifiable(t *testing.T) {
+	const rule = "MBP.SNAP.GROUP_STRUCTURE"
+	steps := []mbpStep{
+		mbpFrame(core.PortSnapshot, 0, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 10, 3, 7, 0, 0)),
+		mbpFrame(core.PortSnapshot, 1, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(7, 1000, 5, mbpClearSideBid)),
+		mbpFrame(core.PortMktData, 11, 0, 0, wire.TypeInstrReset, 28, 0, mbpInstrReset(1, 11)),
+		mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(2, 11, 1, 8, 0, 0)),
+		mbpFrame(core.PortSnapshot, 3, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(8, 2000, 5, mbpClearSideBid)),
+		mbpFrame(core.PortSnapshot, 4, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(2, 11, 8)),
+	}
+	_, fs := runMBPSteps(t, steps)
+	if viol, _ := countByStatus(t, fs, rule); viol != 0 {
+		t.Errorf("group stopped after its reset: got %d Violation(s), want 0", viol)
+	}
+	if got := countByReason(fs, rule, core.ReasonTransition); got != 1 {
+		t.Errorf("group stopped after its reset: got %d transition finding(s), want 1", got)
+	}
+
+	// Without the reset, the same datagrams are an interleave.
+	_, interleave := runMBPSteps(t, append(steps[:2:2], steps[3:]...))
+	if viol, _ := countByStatus(t, interleave, rule); viol != 1 {
+		t.Errorf("interleave with no reset: got %d Violation(s), want 1", viol)
+	}
+
+	// The next group is usually the same instrument's recovery snapshot. The
+	// stopped group gets its finding then too.
+	recovery := []mbpStep{
+		steps[0], steps[1], steps[2],
+		mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 11, 1, 8, 0, 0)),
+		mbpFrame(core.PortSnapshot, 3, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(8, 2000, 5, mbpClearSideBid)),
+		mbpFrame(core.PortSnapshot, 4, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 11, 8)),
+	}
+	_, same := runMBPSteps(t, recovery)
+	if viol, _ := countByStatus(t, same, rule); viol != 0 {
+		t.Errorf("group stopped before its recovery: got %d Violation(s), want 0", viol)
+	}
+	if got := countByReason(same, rule, core.ReasonTransition); got != 1 {
+		t.Errorf("group stopped before its recovery: got %d transition finding(s), want 1", got)
 	}
 }
 

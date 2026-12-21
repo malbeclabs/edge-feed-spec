@@ -113,6 +113,15 @@ func (e *Engine) runOracleForGroup(ch uint8, snap *openSnapshot, snapPortSeq uin
 		return
 	}
 
+	// An InstrumentReset of the instrument discarded the group while it was
+	// open. The group shows the book before the reset, and the engine's book is
+	// the book after it.
+	if snap.resetDiscarded {
+		e.unverifiable(key, snapPortSeq, core.ReasonTransition,
+			fmt.Sprintf("instrument %d: an InstrumentReset of the instrument discarded this snapshot group, so the group shows the book before the reset", instrID))
+		return
+	}
+
 	// --- Gate 1: gateConsumer-equivalent check for the oracle.
 	// We need: refdata ready + instrument known + bookTrusted.
 	// We cannot call gateConsumer (which requires a perInstrSeq argument), so

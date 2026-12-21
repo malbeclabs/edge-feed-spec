@@ -249,6 +249,13 @@ type mbpOpenSnap struct {
 	// sentinel because seq 0 is the first frame of an era, not "unset".
 	lastSnapPortSeq    uint64
 	lastSnapPortSeqSet bool
+	// resetDiscarded is true when an InstrumentReset of the group's instrument
+	// arrived while the group was open, with a New Anchor Seq after the group's
+	// Anchor Seq. Step 1 discards the group, but the publisher can complete it
+	// (option a) or stop it (option b). The engine keeps the group open and
+	// grades its structure. The oracle does not compare it, and it does not
+	// become the baseline.
+	resetDiscarded bool
 }
 
 type mbpState struct {
@@ -588,18 +595,20 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// A mismatch of a group that this reset precedes was compared with the
 			// ladder the reset discards.
 			e.dropMBPHeldForReset(ch, k.instrID, instrResetNewAnchorSeq(m))
-			// Step 1 discards "any open snapshot for `I`" too, so a level of that group
-			// arriving afterwards belongs to nothing (malbeclabs/phoenix#163).
+			// Step 1 discards "any open snapshot for `I`" too. The publisher can
+			// complete that group (option a), and the reset and the group use
+			// different ports, so the engine can read the reset before the rest of a
+			// group that the publisher sent first (malbeclabs/hyperliquid#745). The
+			// group stays open, and its levels and its End stay in it. It is marked
+			// so that it does not reach the oracle or the baseline.
 			//
 			// A group with an Anchor Seq at or after New Anchor Seq is not that group.
 			// It is the recovery snapshot that the reset requires. The publisher sends
 			// it after the reset, but the two travel on different ports, so the engine
 			// can classify its SnapshotBegin first. Step 3 accepts this snapshot.
-			// Discarding it makes its levels and its End orphans, which are not a
-			// publisher defect.
 			if open := e.mbp.open[ch]; open != nil && open.key == k &&
 				open.anchor < instrResetNewAnchorSeq(m) {
-				delete(e.mbp.open, ch)
+				open.resetDiscarded = true
 			}
 		}
 	}
@@ -936,9 +945,10 @@ func mbpReason(st core.Status) string {
 // **Before the channel's first `SnapshotBegin`, forgiven; after it, charged.** The
 // rotation is continuous, so every capture and every live join opens mid-group —
 // the tail's treatment in `flushOpenMBPSnaps`, applied to the head. But after one,
-// an orphan is a group's tail emitted after an `InstrumentReset` discarded it
-// (malbeclabs/phoenix#163), and blanket-forgiving orphans silences the rule while
-// still looking clean on a capture's head.
+// an orphan has no group. The tail of a group that an `InstrumentReset` discarded
+// stays in that group (resetDiscarded), so it is not an orphan. Blanket-forgiving
+// orphans silences the rule while still looking clean on a capture's head
+// (malbeclabs/phoenix#163).
 //
 // On a straggler state, an orphan before its first `SnapshotBegin` belongs to a
 // group that began before the wipe. The Reset Count change ended that group, so
@@ -981,7 +991,16 @@ func (e *Engine) checkMBPSnapshot(f *wire.Frame, ch uint8, seq uint64) {
 			// all frames carrying levels for one instrument MUST precede the first
 			// frame for another. Gated, because a dropped SnapshotEnd produces exactly
 			// this shape from a conformant publisher.
-			if prev := e.mbp.open[ch]; prev != nil && prev.key != k {
+			//
+			// A reset discarded the group, and the publisher can stop such a group
+			// (option b). Then the open group is not an interleave, and it gets its
+			// finding here whatever the new group's instrument: the next group is
+			// usually the same instrument's recovery snapshot.
+			if prev := e.mbp.open[ch]; prev != nil && prev.resetDiscarded {
+				e.unverified("MBP.SNAP.GROUP_STRUCTURE", core.ReasonTransition, core.PortSnapshot, seq, ch, prev.key.instrID,
+					fmt.Sprintf("SnapshotBegin for instrument %d before the End of the group for %d, which an InstrumentReset discarded: the publisher can stop that group",
+						k.instrID, prev.key.instrID))
+			} else if prev != nil && prev.key != k {
 				st := e.mbpGroupStatus(ch, prev)
 				e.Emit("MBP.SNAP.GROUP_STRUCTURE", st, core.PortSnapshot, seq, ch, k.instrID,
 					fmt.Sprintf("SnapshotBegin for instrument %d while a group for %d is still open",
@@ -1143,6 +1162,15 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	// violation count.
 	e.passed("MBP.SNAP.GROUP_STRUCTURE", core.PortSnapshot, seq, ch, open.key.instrID,
 		fmt.Sprintf("group (Snapshot ID %d) well-formed: %d level(s) between Begin and End", open.snapID, open.count))
+
+	// A reset discarded the group, so the group shows the ladder before the reset.
+	// The reset restarted the instrument, so the group is not compared and does
+	// not become the baseline.
+	if open.resetDiscarded {
+		e.unverified("MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", core.ReasonTransition, core.PortSnapshot, seq, ch, open.key.instrID,
+			"an InstrumentReset of the instrument discarded this group, so the group shows the ladder before the reset")
+		return
+	}
 
 	in := e.mbp.get(open.key, e.curCaptureEpoch, e.mbpLossNow(open.key.ch))
 	// A group behind the adopted baseline from another address is a new session, not
