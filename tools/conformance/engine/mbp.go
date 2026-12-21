@@ -87,6 +87,12 @@ type mbpInstr struct {
 	// sawSnapshotSinceDelta tracks whether a snapshot completed since the last
 	// delta, so a delta restarting at 1 across that boundary is attributable.
 	sawSnapshotSinceDelta bool
+	// awaitingRecovery is true from an InstrumentReset of the instrument until a
+	// group at or after its New Anchor Seq, recoveryAnchor, completes. A group
+	// that opens meanwhile anchored before recoveryAnchor shows the ladder that
+	// the reset discards (#172).
+	awaitingRecovery bool
+	recoveryAnchor   uint64
 	// captureEpoch is the arrival-time capture-loss epoch of the last delta that
 	// established or advanced this instrument's numbering. Behind the epoch
 	// stamped on the delta in hand, it means the capture admitted a drop between
@@ -152,6 +158,7 @@ func (in *mbpInstr) restart() {
 	in.lastSeq, in.lastSeqSet = 0, false
 	in.holeTop, in.holeOpen, in.holeReason = 0, false, ""
 	in.sawSnapshotSinceDelta = false
+	in.awaitingRecovery, in.recoveryAnchor = false, 0
 	in.base, in.baseSet, in.journal = nil, false, nil
 	in.overflow, in.droppedMax = false, 0
 	in.deltaSrc, in.baseSrc = netip.Addr{}, netip.Addr{}
@@ -589,6 +596,7 @@ func (e *Engine) checkMBP(f *wire.Frame, ch uint8) {
 			// The reset discards level state and requires a recovery snapshot
 			// before deltas resume, so the reconstruction restarts from there.
 			in.restart()
+			in.awaitingRecovery, in.recoveryAnchor = true, instrResetNewAnchorSeq(m)
 			// The recovery snapshot is out of cycle: MBP.SNAP.CYCLE_PERIOD does not
 			// count it as a periodic one.
 			e.snapCycleReset(ch, k.instrID, instrResetNewAnchorSeq(m), f.Header.SendTS)
@@ -1019,6 +1027,16 @@ func (e *Engine) checkMBPSnapshot(f *wire.Frame, ch uint8, seq uint64) {
 				lastSnapPortSeq:    seq,
 				lastSnapPortSeqSet: true,
 			}
+			// A group anchored before a reset that the engine already read shows the
+			// ladder that the reset discards. The reset can overtake the whole group,
+			// its SnapshotBegin included, because the two use different ports, and a
+			// shallow book puts the whole group in one datagram (#172). Mark it as the
+			// reset arm marks a group open at the reset. A group at or after New
+			// Anchor Seq is the recovery.
+			if in := e.mbp.instr[k]; in != nil && in.awaitingRecovery &&
+				snapshotBeginAnchorSeq(m) < in.recoveryAnchor {
+				e.mbp.open[ch].resetDiscarded = true
+			}
 
 		case wire.TypeSnapshotLevel:
 			if m.Length != 32 {
@@ -1173,6 +1191,11 @@ func (e *Engine) finishMBPSnapshot(m wire.Message, ch uint8, seq uint64) {
 	}
 
 	in := e.mbp.get(open.key, e.curCaptureEpoch, e.mbpLossNow(open.key.ch))
+	// The recovery completed, so a later group anchored before the reset is not
+	// the one the reset overtook.
+	if in.awaitingRecovery && open.anchor >= in.recoveryAnchor {
+		in.awaitingRecovery = false
+	}
 	// A group behind the adopted baseline from another address is a new session, not
 	// a late group. A group at or past the baseline from another address is either
 	// a lease move or a new session whose deltas this engine has not yet classified,
