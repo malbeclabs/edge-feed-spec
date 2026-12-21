@@ -993,18 +993,18 @@ func (e *Engine) checkMBPSnapshot(f *wire.Frame, ch uint8, seq uint64) {
 			// this shape from a conformant publisher.
 			//
 			// A reset discarded the group, and the publisher can stop such a group
-			// (option b). Then the open group is not an interleave.
-			if prev := e.mbp.open[ch]; prev != nil && prev.key != k {
-				if prev.resetDiscarded {
-					e.unverified("MBP.SNAP.GROUP_STRUCTURE", core.ReasonTransition, core.PortSnapshot, seq, ch, prev.key.instrID,
-						fmt.Sprintf("SnapshotBegin for instrument %d before the End of the group for %d, which an InstrumentReset discarded: the publisher can stop that group",
-							k.instrID, prev.key.instrID))
-				} else {
-					st := e.mbpGroupStatus(ch, prev)
-					e.Emit("MBP.SNAP.GROUP_STRUCTURE", st, core.PortSnapshot, seq, ch, k.instrID,
-						fmt.Sprintf("SnapshotBegin for instrument %d while a group for %d is still open",
-							k.instrID, prev.key.instrID), mbpReason(st))
-				}
+			// (option b). Then the open group is not an interleave, and it gets its
+			// finding here whatever the new group's instrument: the next group is
+			// usually the same instrument's recovery snapshot.
+			if prev := e.mbp.open[ch]; prev != nil && prev.resetDiscarded {
+				e.unverified("MBP.SNAP.GROUP_STRUCTURE", core.ReasonTransition, core.PortSnapshot, seq, ch, prev.key.instrID,
+					fmt.Sprintf("SnapshotBegin for instrument %d before the End of the group for %d, which an InstrumentReset discarded: the publisher can stop that group",
+						k.instrID, prev.key.instrID))
+			} else if prev != nil && prev.key != k {
+				st := e.mbpGroupStatus(ch, prev)
+				e.Emit("MBP.SNAP.GROUP_STRUCTURE", st, core.PortSnapshot, seq, ch, k.instrID,
+					fmt.Sprintf("SnapshotBegin for instrument %d while a group for %d is still open",
+						k.instrID, prev.key.instrID), mbpReason(st))
 			}
 			e.mbp.sawBegin[ch] = true
 			e.snapCycleBegin(ch, k.instrID, snapshotBeginAnchorSeq(m))

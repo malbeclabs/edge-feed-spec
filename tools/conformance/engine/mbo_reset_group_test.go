@@ -253,3 +253,117 @@ func TestResetDoesNotExcuseAMalformedGroup(t *testing.T) {
 		}
 	})
 }
+
+// The reset can overtake the whole group of its instrument, SnapshotBegin
+// included. A shallow book puts the whole group in one datagram. A group
+// anchored before New Anchor Seq shows the book that the reset discards, so the
+// engine marks it when it opens, as it marks a group open at the reset.
+func TestResetThatOvertakesTheWholeGroupDiscardsIt(t *testing.T) {
+	const ch, instrA = uint8(1), uint32(750)
+	start := []streamEntry{
+		mktdataEntrySeq(buildOrderAddFrame(ch, instrA, 1), 1),
+		mktdataEntrySeq(buildInstrumentResetFrame(ch, instrA, 2), 2),
+		flushEntry(),
+		snapEntrySeq(buildSnapBeginFull(ch, instrA, 1, 1, 1, 1), 1),
+		snapEntrySeq(buildSnapOrderFull(ch, 1, 1001, 100), 2),
+		snapEntrySeq(buildSnapEndFull(ch, instrA, 1, 1), 3),
+		flushEntry(),
+	}
+
+	e, ac := newMBOEngineW1()
+	runStream(e, start)
+	if v := violations(ac, ""); len(v) != 0 {
+		t.Errorf("got %d violation(s) for a group that its reset overtook, want 0%s", len(v), describe(v))
+	}
+	if !hasUnverifiable(ac, resetGroupOracle, core.ReasonTransition) {
+		t.Errorf("the overtaken group got no %s Unverifiable with reason %q%s",
+			resetGroupOracle, core.ReasonTransition, describe(findingsFor(ac, resetGroupOracle)))
+	}
+	if dt := e.mbo.tracker(ch, instrA); dt.seeded || dt.bookTrusted {
+		t.Error("the overtaken group seeded the book of A: the reset discarded the book that the group shows")
+	}
+	if !e.mbo.tracker(ch, instrA).awaitingRecovery {
+		t.Error("the overtaken group was taken as the recovery snapshot of the reset")
+	}
+
+	t.Run("the recovery follows", func(t *testing.T) {
+		e, ac := newMBOEngineW1()
+		runStream(e, append(start,
+			snapEntrySeq(buildSnapBeginFull(ch, instrA, 2, 0, 2, 1), 4),
+			snapEntrySeq(buildSnapEndFull(ch, instrA, 2, 2), 5),
+			flushEntry(),
+			mktdataEntrySeq(buildOrderAddFrame(ch, instrA, 2), 3),
+		))
+		e.EndRun()
+		if v := violations(ac, ""); len(v) != 0 {
+			t.Errorf("got %d violation(s), want 0%s", len(v), describe(v))
+		}
+		if !hasPass(ac, "RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET") {
+			t.Error("the recovery snapshot did not pass RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET")
+		}
+	})
+
+	// A publisher that never sends the recovery is still caught.
+	t.Run("no recovery", func(t *testing.T) {
+		e, ac := newMBOEngineW1()
+		runStream(e, start)
+		e.EndRun()
+		if !hasViolation(ac, "RESET.SNAPSHOT_FOLLOWS") {
+			t.Errorf("no RESET.SNAPSHOT_FOLLOWS Violation for a reset with no recovery%s",
+				describe(findingsFor(ac, "RESET.SNAPSHOT_FOLLOWS")))
+		}
+	})
+}
+
+// The publisher stops the group of A at its reset (option b) and sends the
+// recovery group. The engine can read the recovery SnapshotBegin before the
+// reset, and then the reset does not mark the open group in time. A new group of
+// the same instrument anchored past the mktdata series read so far can be that
+// recovery, so the stopped group is unverifiable, reason reorder.
+func TestStoppedGroupBeforeAnUnreadResetIsAReorder(t *testing.T) {
+	const ch, instrA = uint8(1), uint32(760)
+	run := func(recoveryAnchor uint64, reset bool) *allCapture {
+		e, ac := newMBOEngineW1()
+		entries := []streamEntry{
+			mktdataEntrySeq(buildOrderAddFrame(ch, instrA, 1), 1),
+			flushEntry(),
+			snapEntrySeq(buildSnapBeginFull(ch, instrA, 1, 2, 1, 1), 1),
+			snapEntrySeq(buildSnapOrderFull(ch, 1, 1001, 100), 2),
+			flushEntry(),
+		}
+		if reset {
+			// The reset waits in the mktdata reorder buffer. The SnapshotOrder
+			// pushes the recovery SnapshotBegin out of the snapshot reorder
+			// buffer, so the engine reads the SnapshotBegin first.
+			entries = append(entries, mktdataEntrySeq(buildInstrumentResetFrame(ch, instrA, 2), 2))
+		}
+		entries = append(entries,
+			snapEntrySeq(buildSnapBeginFull(ch, instrA, recoveryAnchor, 1, 2, 1), 3),
+			snapEntrySeq(buildSnapOrderFull(ch, 2, 1002, 200), 4),
+			flushEntry(),
+			snapEntrySeq(buildSnapEndFull(ch, instrA, recoveryAnchor, 2), 5),
+			flushEntry(),
+		)
+		runStream(e, entries)
+		return ac
+	}
+
+	ac := run(2, true)
+	if !hasUnverifiable(ac, "SNAP.ANCHOR_IS_MKTDATA_SEQ", core.ReasonReorder) {
+		t.Fatalf("the engine did not read the recovery SnapshotBegin before the reset%s", describe(ac.findings))
+	}
+	if v := violations(ac, ""); len(v) != 0 {
+		t.Errorf("got %d violation(s), want 0%s", len(v), describe(v))
+	}
+	if !hasUnverifiable(ac, "SNAP.BEGIN_ORDER_END_GROUPING", core.ReasonReorder) {
+		t.Errorf("the stopped group got no SNAP.BEGIN_ORDER_END_GROUPING Unverifiable with reason %q%s",
+			core.ReasonReorder, describe(findingsFor(ac, "SNAP.BEGIN_ORDER_END_GROUPING")))
+	}
+
+	// Guard: a new group of A inside the mktdata series read so far is a group
+	// with no End, as before.
+	ac = run(1, false)
+	if v := violations(ac, "SNAP.BEGIN_ORDER_END_GROUPING"); len(v) != 1 {
+		t.Errorf("got %d SNAP.BEGIN_ORDER_END_GROUPING violation(s), want 1%s", len(v), describe(ac.findings))
+	}
+}

@@ -1285,13 +1285,22 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 			e.unverified("SNAP.BEGIN_ORDER_END_GROUPING", core.ReasonTransition, core.PortSnapshot, snapPortSeq, ch, prev.instrID,
 				resetDiscardedNoEnd(prev, fmt.Sprintf("before SnapshotBegin (snapshot id %d)", snapID)))
 		} else {
-			st := core.Violation
-			if prev.dirty {
+			st, reason := core.Violation, ""
+			switch {
+			case prev.dirty:
 				st = core.Unverifiable
+			case prev.instrID == instrID && e.mbo.highestMktdataSeqSet && anchorSeq > e.mbo.highestMktdataSeq &&
+				(!gaplessMkt || e.mktdataPending(ch)):
+				// A new group of the same instrument, anchored past the mktdata
+				// series read so far, can be the recovery snapshot of a reset that
+				// the engine has not read yet. That reset discards the open group,
+				// and the publisher can stop it (option b). The gate is the one
+				// SNAP.ANCHOR_IS_MKTDATA_SEQ uses.
+				st, reason = core.Unverifiable, core.ReasonReorder
 			}
 			e.Emit("SNAP.BEGIN_ORDER_END_GROUPING", st, core.PortSnapshot, snapPortSeq, ch, prev.instrID,
 				fmt.Sprintf("instrument %d: new SnapshotBegin (snapshot id %d) while previous group (snapshot id %d) still open",
-					instrID, snapID, prev.snapshotID))
+					instrID, snapID, prev.snapshotID), reason)
 		}
 	}
 
@@ -1299,7 +1308,7 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// (from this Begin's frame onward). Pre-group era gaps do not taint this
 	// group. lastSnapPortSeq is seeded with snapPortSeq so subsequent frames
 	// can detect forward gaps within the group.
-	e.mbo.openSnaps[ch] = &openSnapshot{
+	open := &openSnapshot{
 		instrID:            instrID,
 		snapshotID:         snapID,
 		anchorSeq:          anchorSeq,
@@ -1313,6 +1322,18 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 		lastSnapPortSeq:    snapPortSeq,
 		lastSnapPortSeqSet: true,
 	}
+	// A group anchored before a reset that the engine already read shows the book
+	// that the reset discards. The reset can overtake the whole group, its
+	// SnapshotBegin included, because the two use different ports. A shallow book
+	// puts the whole group in one datagram. Mark the group as onInstrumentReset
+	// marks a group that is open when the reset arrives. The instrument still
+	// waits for its recovery, so a publisher that sends none, or one with a wrong
+	// anchor below New Anchor Seq, fails RESET.SNAPSHOT_FOLLOWS.
+	if dt := e.mbo.trackers[instrTrackerKey{ch, instrID}]; dt != nil &&
+		dt.awaitingRecovery && anchorSeq < dt.awaitingRecoveryAnchor {
+		open.resetDiscarded = true
+	}
+	e.mbo.openSnaps[ch] = open
 }
 
 // handleSnapOrder processes a SnapshotOrder (0x21) message against the open group.

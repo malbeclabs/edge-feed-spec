@@ -138,11 +138,16 @@ func TestResetNoRecoveryAtEndOfRun(t *testing.T) {
 }
 
 // --- TestResetRecoveryWrongAnchor: recovery snapshot with wrong anchor → RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET ---
+//
+// The wrong anchor is after New Anchor Seq. A group anchored before it shows the
+// book that the reset discards, so the engine does not take it as the recovery,
+// and the missing recovery fails RESET.SNAPSHOT_FOLLOWS instead
+// (TestResetThatOvertakesTheWholeGroupDiscardsIt).
 
 func TestResetRecoveryWrongAnchor(t *testing.T) {
-	const ch, instrID = uint8(1), uint32(303)
+	const ch, instrID, otherID = uint8(1), uint32(303), uint32(304)
 	const resetAnchor = uint64(5) // New Anchor Seq from InstrumentReset
-	const wrongAnchor = uint64(3) // != resetAnchor
+	const wrongAnchor = uint64(7) // != resetAnchor
 
 	e, ac := newMBOEngineW1()
 
@@ -157,12 +162,16 @@ func TestResetRecoveryWrongAnchor(t *testing.T) {
 	clearFindings(ac)
 
 	// InstrumentReset at mktdata seq=5, New Anchor Seq=5. Gapless (4→5).
+	// Deltas of another instrument at seqs 6 and 7 put the wrong anchor inside
+	// the mktdata series.
 	runStream(e, []streamEntry{
 		mktdataEntrySeq(buildInstrumentResetFrame(ch, instrID, resetAnchor), resetAnchor),
+		mktdataEntrySeq(buildOrderAddFrame(ch, otherID, 1), 6),
+		mktdataEntrySeq(buildOrderAddFrame(ch, otherID, 2), 7),
 	})
 	clearFindings(ac)
 
-	// Recovery snapshot arrives with the WRONG anchor (3 instead of 5).
+	// Recovery snapshot arrives with the WRONG anchor (7 instead of 5).
 	// Snapshot port is gapless (seqs 1→2 contiguous).
 	runStream(e, []streamEntry{
 		snapEntry(buildSnapBeginFull(ch, instrID, wrongAnchor, 0, 20, 2), 1),

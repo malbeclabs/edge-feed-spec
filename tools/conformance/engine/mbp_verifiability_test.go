@@ -771,6 +771,22 @@ func TestMBPResetDiscardedGroupWithoutEndIsUnverifiable(t *testing.T) {
 	if viol, _ := countByStatus(t, interleave, rule); viol != 1 {
 		t.Errorf("interleave with no reset: got %d Violation(s), want 1", viol)
 	}
+
+	// The next group is usually the same instrument's recovery snapshot. The
+	// stopped group gets its finding then too.
+	recovery := []mbpStep{
+		steps[0], steps[1], steps[2],
+		mbpFrame(core.PortSnapshot, 2, 0, 0, wire.TypeSnapshotBegin, 40, 1, mbpSnapBegin(1, 11, 1, 8, 0, 0)),
+		mbpFrame(core.PortSnapshot, 3, 0, 0, wire.TypeSnapshotLevel, 32, 1, mbpSnapLevel(8, 2000, 5, mbpClearSideBid)),
+		mbpFrame(core.PortSnapshot, 4, 0, 0, wire.TypeSnapshotEnd, 20, 1, mbpSnapEnd(1, 11, 8)),
+	}
+	_, same := runMBPSteps(t, recovery)
+	if viol, _ := countByStatus(t, same, rule); viol != 0 {
+		t.Errorf("group stopped before its recovery: got %d Violation(s), want 0", viol)
+	}
+	if got := countByReason(same, rule, core.ReasonTransition); got != 1 {
+		t.Errorf("group stopped before its recovery: got %d transition finding(s), want 1", got)
+	}
 }
 
 // mbpInstrReset is the body of an InstrumentReset of instrID with New Anchor Seq
