@@ -4,7 +4,7 @@ package engine
 //
 // Rules exercised:
 //   SNAP.BEGIN_ORDER_END_GROUPING         — interleaved instruments / missing Begin / missing End
-//   SNAP.TOTAL_ORDERS_COUNT_MATCH         — over-count (always Violation) / under-count (Unverifiable on gap)
+//   SNAP.TOTAL_ORDERS_COUNT_MATCH         — over-count (Violation, Unverifiable only for a group that loss merged) / under-count (Unverifiable on gap)
 //   SNAP.END_FIELDS_MATCH_BEGIN           — End fields must equal Begin fields
 //   SNAP.ORDER_SNAPSHOT_ID_MATCH          — SnapshotOrder snapshot id must match open group
 //   SNAP.SNAPSHOT_ORDER_NO_DUP_ORDER_ID   — duplicate order id within a group
@@ -217,7 +217,7 @@ func TestSnapGroupEndWithoutBegin(t *testing.T) {
 	}
 }
 
-// --- TestSnapGroupOverCount: received > total → always Violation ---
+// --- TestSnapGroupOverCount: received > total on a group with no gap → Violation ---
 
 func TestSnapGroupOverCount(t *testing.T) {
 	const ch, instrID, snapID = uint8(1), uint32(204), uint32(20)
@@ -240,9 +240,9 @@ func TestSnapGroupOverCount(t *testing.T) {
 	}
 }
 
-// --- TestSnapGroupOverCountAlwaysViolation: over-count stays Violation even on gap ---
+// --- TestSnapGroupOverCountWithOwnEndStaysViolation: over-count on a group with a gap and its own End → Violation ---
 
-func TestSnapGroupOverCountAlwaysViolation(t *testing.T) {
+func TestSnapGroupOverCountWithOwnEndStaysViolation(t *testing.T) {
 	const ch, instrID, snapID = uint8(1), uint32(205), uint32(21)
 	e, ac := newMBOEngineW1()
 
@@ -259,14 +259,245 @@ func TestSnapGroupOverCountAlwaysViolation(t *testing.T) {
 		snapEntry(buildSnapEndFull(ch, instrID, 1, snapID), 5),
 	})
 
-	// Even with a gap, over-count must be Violation (not Unverifiable).
+	// The End is the group's own, so no other group merged into it.
 	for _, fn := range findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
 		if fn.Status != core.Violation {
-			t.Errorf("over-count must always be Violation even with snapshot-port gap, got %v", fn.Status)
+			t.Errorf("over-count with the group's own End must be Violation even with a snapshot-port gap, got %v", fn.Status)
 		}
 	}
 	if !hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
 		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Violation for over-count with gap")
+	}
+}
+
+// --- Groups that loss merged: the End of one group and the Begin of the next are lost ---
+
+// TestSnapGroupLossMergedForeignIDIsNotOverCount sends two correct groups with
+// different Snapshot IDs. The datagrams that carry the End of group A and the
+// Begin of group B are lost. The orders of B then arrive while A is open. The
+// spec tells a subscriber to discard a SnapshotOrder whose Snapshot ID does not
+// match the open group, so the orders of B must not count against the Total
+// Orders of A.
+func TestSnapGroupLossMergedForeignIDIsNotOverCount(t *testing.T) {
+	const ch = uint8(1)
+	const instrA, snapA = uint32(300), uint32(30)
+	const instrB, snapB = uint32(301), uint32(31)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 2, snapA, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapA, 1, 100), 2),
+		snapEntry(buildSnapOrderFull(ch, snapA, 2, 100), 3),
+		// Lost: seq 4 is the End of A, seq 5 is the Begin of B (Total Orders 3).
+		snapEntry(buildSnapOrderFull(ch, snapB, 3, 100), 6),
+		snapEntry(buildSnapOrderFull(ch, snapB, 4, 100), 7),
+		snapEntry(buildSnapOrderFull(ch, snapB, 5, 100), 8),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapB), 9),
+	})
+
+	if hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Errorf("orders of another group counted against Total Orders: %v",
+			findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH"))
+	}
+	// The other rules grade the merge as before: each foreign order once, and
+	// the End of B once, all as loss.
+	if got := findingsFor(ac, "SNAP.ORDER_SNAPSHOT_ID_MATCH"); len(got) != 3 {
+		t.Errorf("SNAP.ORDER_SNAPSHOT_ID_MATCH: got %d findings, want 3", len(got))
+	}
+	for _, fn := range findingsFor(ac, "SNAP.ORDER_SNAPSHOT_ID_MATCH") {
+		if fn.Status != core.Unverifiable {
+			t.Errorf("SNAP.ORDER_SNAPSHOT_ID_MATCH after a gap: got %v, want Unverifiable", fn.Status)
+		}
+	}
+	if got := findingsFor(ac, "SNAP.END_FIELDS_MATCH_BEGIN"); len(got) != 1 || got[0].Status != core.Unverifiable {
+		t.Errorf("SNAP.END_FIELDS_MATCH_BEGIN: got %v, want one Unverifiable", got)
+	}
+	// The Price Bound of A does not apply to an order of B. Each foreign order is
+	// still one opportunity, and the ID mismatch names it.
+	if got := findingsFor(ac, "SNAP.ORDER_PRICE_BOUND"); len(got) != 5 {
+		t.Errorf("SNAP.ORDER_PRICE_BOUND: got %d findings, want 5 (one per SnapshotOrder)", len(got))
+	}
+	superseded := 0
+	for _, fn := range findingsFor(ac, "SNAP.ORDER_PRICE_BOUND") {
+		if fn.Status == core.Unverifiable && fn.Reason == core.ReasonSuperseded {
+			superseded++
+		}
+	}
+	if superseded != 3 {
+		t.Errorf("SNAP.ORDER_PRICE_BOUND: got %d superseded, want 3 (the orders of B)", superseded)
+	}
+}
+
+// TestSnapGroupLossMergedSameIDIsUnverifiable is the same loss with a publisher
+// that mints the Snapshot ID per instrument, which the spec permits. Both groups
+// then carry the same ID, so the orders of B are not foreign by ID. The End of B
+// names another instrument with the ID of A, after a gap inside A. That is the
+// shape of a merge, so the over-count is loss, as in market-by-price (#113).
+func TestSnapGroupLossMergedSameIDIsUnverifiable(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(7)
+	const instrA, instrB = uint32(310), uint32(311)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 2, snapID, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 2),
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 3),
+		// Lost: seq 4 is the End of A, seq 5 is the Begin of B.
+		snapEntry(buildSnapOrderFull(ch, snapID, 3, 100), 6),
+		snapEntry(buildSnapOrderFull(ch, snapID, 4, 100), 7),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 8),
+	})
+
+	if hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Errorf("over-count of a merged group graded as a violation: %v",
+			findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH"))
+	}
+	if !hasUnverifiable(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH", core.ReasonLoss) {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Unverifiable (loss) for a merged group")
+	}
+}
+
+// TestSnapGroupLossMergedAtSeqZeroIsUnverifiable: the same merge as
+// TestSnapGroupLossMergedSameIDIsUnverifiable, but group A's Begin is the
+// first frame of the snapshot series, at Sequence Number 0. The gap after it
+// must still taint the group.
+func TestSnapGroupLossMergedAtSeqZeroIsUnverifiable(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(12)
+	const instrA, instrB = uint32(312), uint32(313)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 2, snapID, 1), 0),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 2),
+		// Lost: seq 3 is the End of A, seq 4 is the Begin of B.
+		snapEntry(buildSnapOrderFull(ch, snapID, 3, 100), 5),
+		snapEntry(buildSnapOrderFull(ch, snapID, 4, 100), 6),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 7),
+	})
+
+	if hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Errorf("over-count of a merged group at Sequence Number 0 graded as a violation: %v",
+			findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH"))
+	}
+	if !hasUnverifiable(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH", core.ReasonLoss) {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Unverifiable (loss) for a merged group at Sequence Number 0")
+	}
+}
+
+// TestSnapGroupOverCountBeforeGapStaysViolation: the same merge, but group A
+// already carried more orders than its Total Orders before the gap. The orders of
+// B can only arrive after the gap, so that over-count is the publisher's.
+func TestSnapGroupOverCountBeforeGapStaysViolation(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(8)
+	const instrA, instrB = uint32(320), uint32(321)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 1, snapID, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 2),
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 3), // over-count before the gap
+		// Lost: seq 4 and seq 5.
+		snapEntry(buildSnapOrderFull(ch, snapID, 3, 100), 6),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 7),
+	})
+
+	if !hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Violation for an over-count sent before the gap")
+	}
+}
+
+// TestSnapGroupOverCountWithForeignIDEndStaysViolation: a gap inside the group,
+// then an End for another instrument with a different Snapshot ID. Orders that
+// carry the ID of A cannot come from that group, so the over-count is the
+// publisher's.
+func TestSnapGroupOverCountWithForeignIDEndStaysViolation(t *testing.T) {
+	const ch, snapA = uint8(1), uint32(9)
+	const instrA, instrB = uint32(330), uint32(331)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 1, snapA, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapA, 1, 100), 2),
+		// Lost: seq 3.
+		snapEntry(buildSnapOrderFull(ch, snapA, 2, 100), 4), // over-count after the gap
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapA+1), 5),
+	})
+
+	if !hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Violation when the End cannot belong to a merged group")
+	}
+}
+
+// TestSnapGroupOverCountOnCleanGroupStaysViolation: an End for another
+// instrument with the same Snapshot ID, but no gap inside the group. Without
+// loss no group can merge, so the over-count is the publisher's.
+func TestSnapGroupOverCountOnCleanGroupStaysViolation(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(10)
+	const instrA, instrB = uint32(340), uint32(341)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 1, snapID, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 2),
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 3), // over-count, no gap
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 4),
+	})
+
+	if !hasViolation(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH") {
+		t.Error("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Violation for an over-count on a group with no gap")
+	}
+}
+
+// TestSnapGroupMergeBaselineIsFirstGap: a second gap inside the merged orders
+// does not move the baseline. Group A is complete at the first gap. The orders
+// after it can be of the merged group, so the over-count is loss.
+func TestSnapGroupMergeBaselineIsFirstGap(t *testing.T) {
+	const ch, snapID = uint8(1), uint32(11)
+	const instrA, instrB = uint32(350), uint32(351)
+	e, ac := newMBOEngineW1()
+
+	feedMktdataSeq(e, buildOrderAddFrame(ch, instrA, 1), 1)
+	e.Flush()
+	clearFindings(ac)
+
+	runStream(e, []streamEntry{
+		snapEntry(buildSnapBeginFull(ch, instrA, 1, 1, snapID, 1), 1),
+		snapEntry(buildSnapOrderFull(ch, snapID, 1, 100), 2),
+		// Lost: seq 3 and seq 4, the End of A and the Begin of B.
+		snapEntry(buildSnapOrderFull(ch, snapID, 2, 100), 5),
+		// Lost: seq 6.
+		snapEntry(buildSnapOrderFull(ch, snapID, 3, 100), 7),
+		snapEntry(buildSnapEndFull(ch, instrB, 1, snapID), 8),
+	})
+
+	if !hasUnverifiable(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH", core.ReasonLoss) {
+		t.Errorf("expected SNAP.TOTAL_ORDERS_COUNT_MATCH Unverifiable (loss): %v",
+			findingsFor(ac, "SNAP.TOTAL_ORDERS_COUNT_MATCH"))
 	}
 }
 

@@ -203,7 +203,12 @@ type openSnapshot struct {
 	orders map[uint64]snapOrderRecord
 	// dirty is true if a snapshot-port seq gap was observed DURING this group
 	// (i.e. after this group's SnapshotBegin). Pre-group gaps do not set dirty.
+	// Set it with taint, which also records cleanCount.
 	dirty bool
+	// cleanCount is received at the moment the group became dirty. Orders of a
+	// group that loss merged into this one arrive only after that moment, so an
+	// over-count already present in cleanCount is the publisher's.
+	cleanCount uint32
 	// captureEpoch is the arrival-time capture-loss epoch this group opened at.
 	// A drop admitted after it is loss inside this group's window — and one that
 	// cost the group its SnapshotEnd leaves no snapshot-port gap for dirty to
@@ -216,7 +221,20 @@ type openSnapshot struct {
 	structuralViolation bool
 	// lastSnapPortSeq is the snapshot-port frame seq of the most-recent frame
 	// processed for this group. Used to detect intra-group gaps.
-	lastSnapPortSeq uint64
+	// lastSnapPortSeqSet says it holds a frame's seq. Sequence Number 0 is a
+	// real frame, the start of the snapshot series, so a zero value cannot
+	// mean "none" (mbpOpenGroup keeps the same flag).
+	lastSnapPortSeq    uint64
+	lastSnapPortSeqSet bool
+}
+
+// taint marks the group dirty. At the first taint it records the order count
+// so far as cleanCount.
+func (o *openSnapshot) taint() {
+	if !o.dirty {
+		o.dirty = true
+		o.cleanCount = o.received
+	}
 }
 
 // oracleSuspect records an unconfirmed mismatch for one instrument.
@@ -1171,10 +1189,10 @@ func (e *Engine) checkMBOSnapshot(f *wire.Frame, ch uint8, snapPortSeq uint64) {
 	// the group's lastSnapPortSeq. This is more precise than the era-wide
 	// dirtyWindow: only gaps that occur DURING the group's lifetime (after its
 	// SnapshotBegin) set the dirty flag.
-	if open := e.mbo.openSnaps[ch]; open != nil && open.lastSnapPortSeq != 0 {
+	if open := e.mbo.openSnaps[ch]; open != nil && open.lastSnapPortSeqSet {
 		if snapPortSeq > open.lastSnapPortSeq+1 {
 			// Forward gap within the group.
-			open.dirty = true
+			open.taint()
 		}
 		open.lastSnapPortSeq = snapPortSeq
 	}
@@ -1255,17 +1273,18 @@ func (e *Engine) handleSnapBegin(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// group. lastSnapPortSeq is seeded with snapPortSeq so subsequent frames
 	// can detect forward gaps within the group.
 	e.mbo.openSnaps[ch] = &openSnapshot{
-		instrID:         instrID,
-		snapshotID:      snapID,
-		anchorSeq:       anchorSeq,
-		total:           totalOrders,
-		received:        0,
-		lastInstrSeqK:   lastInstrSeq,
-		orderIDs:        make(map[uint64]struct{}),
-		orders:          make(map[uint64]snapOrderRecord),
-		dirty:           false,
-		captureEpoch:    e.curCaptureEpoch,
-		lastSnapPortSeq: snapPortSeq,
+		instrID:            instrID,
+		snapshotID:         snapID,
+		anchorSeq:          anchorSeq,
+		total:              totalOrders,
+		received:           0,
+		lastInstrSeqK:      lastInstrSeq,
+		orderIDs:           make(map[uint64]struct{}),
+		orders:             make(map[uint64]snapOrderRecord),
+		dirty:              false,
+		captureEpoch:       e.curCaptureEpoch,
+		lastSnapPortSeq:    snapPortSeq,
+		lastSnapPortSeqSet: true,
 	}
 }
 
@@ -1304,6 +1323,14 @@ func (e *Engine) handleSnapOrder(m wire.Message, ch uint8, snapPortSeq uint64) {
 
 	// SNAP.ORDER_SNAPSHOT_ID_MATCH: SnapshotOrder's snapshot ID must match the
 	// open group's snapshot ID.
+	//
+	// The spec tells a subscriber to discard such an order, so the group does not
+	// take it: it does not count toward Total Orders, and it does not enter the
+	// group's order IDs or the order set that the oracle and the book seed read.
+	// Market-by-price skips a foreign SnapshotLevel the same way. Loss produces
+	// this order from a conformant publisher: when the End of this group and the
+	// Begin of the next are lost, the orders of the next group arrive while this
+	// one is open.
 	if snapID != open.snapshotID {
 		st := core.Violation
 		if open.dirty {
@@ -1314,6 +1341,12 @@ func (e *Engine) handleSnapOrder(m wire.Message, ch uint8, snapPortSeq uint64) {
 		e.Emit("SNAP.ORDER_SNAPSHOT_ID_MATCH", st, core.PortSnapshot, snapPortSeq, ch, open.instrID,
 			fmt.Sprintf("instrument %d: SnapshotOrder snapshot id %d != open group snapshot id %d",
 				open.instrID, snapID, open.snapshotID))
+		// The order is one SNAP.ORDER_PRICE_BOUND opportunity. Its instrument is
+		// not known, so no Price Bound applies to it. The ID finding names it.
+		e.unverified("SNAP.ORDER_PRICE_BOUND", core.ReasonSuperseded, core.PortSnapshot, snapPortSeq, ch, 0,
+			fmt.Sprintf("SnapshotOrder (snapshot id %d) is not of the open group (snapshot id %d), so its instrument and Price Bound are unknown",
+				snapID, open.snapshotID))
+		return
 	}
 
 	// SNAP.EMPTY_BOOK_WELL_FORMED: a TotalOrders==0 group must not have any orders.
@@ -1437,12 +1470,31 @@ func (e *Engine) handleSnapEnd(m wire.Message, ch uint8, snapPortSeq uint64) {
 	// SNAP.TOTAL_ORDERS_COUNT_MATCH: received order count must equal TotalOrders.
 	if open.received != open.total {
 		if open.received > open.total {
-			// Over-count: always a Violation — cannot be caused by transport loss.
+			// Over-count. Loss removes messages from one group, but losing the End
+			// of this group and the Begin of the next merges two groups. An order
+			// of the next group with another Snapshot ID is not counted (see
+			// handleSnapOrder). An order with this group's Snapshot ID is counted,
+			// and a publisher that mints the ID per instrument can give the next
+			// group the same ID. The over-count is loss, as in market-by-price
+			// (finishMBPSnapshot), only in that shape:
+			//
+			//   - an intra-group gap (`dirty`), because only loss can merge;
+			//   - an End from another instrument with this group's Snapshot ID,
+			//     because that is the End of a merged group;
+			//   - no over-count before the gap (`cleanCount`), because the orders
+			//     of the next group can only arrive after it.
+			//
+			// In all other cases the over-count is a Violation.
+			st, reason := core.Violation, ""
+			if open.dirty && endInstrID != open.instrID && endSnapID == open.snapshotID &&
+				open.cleanCount <= open.total {
+				st, reason = core.Unverifiable, core.ReasonLoss
+			}
 			// Mark group structurally invalid so the oracle won't diff against it.
 			open.structuralViolation = true
-			e.Emit("SNAP.TOTAL_ORDERS_COUNT_MATCH", core.Violation, core.PortSnapshot, snapPortSeq, ch, open.instrID,
+			e.Emit("SNAP.TOTAL_ORDERS_COUNT_MATCH", st, core.PortSnapshot, snapPortSeq, ch, open.instrID,
 				fmt.Sprintf("instrument %d: received %d SnapshotOrders but TotalOrders=%d (over-count)",
-					open.instrID, open.received, open.total))
+					open.instrID, open.received, open.total), reason)
 		} else {
 			// Under-count: Unverifiable if the snapshot port had a gap OR transport
 			// corruption during this era (loss/truncation could have dropped the
