@@ -187,7 +187,7 @@ Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, 
 
 ### Changes
 
-**1.10.0** — recorded a second exception to the rule that an ID names a matching engine: an aggregated book holds an ID of its own, and `Venue` and `Code` name its provider. The provider does not have to name the engines that feed the book. A subscriber that adds quantities across Source IDs can count the same resting orders twice if it does not recognize such an ID, so this release tells it not to add quantities under an unrecognized ID. No assignment changed.
+**1.10.0** — recorded a second exception to the rule that an ID names a matching engine: an aggregated book holds an ID of its own, and `Venue` and `Code` name its provider. The provider does not have to name the engines that feed the book. A subscriber that adds quantities across Source IDs can count the same resting orders twice if it does not recognize such an ID, so this release tells it not to add quantities under an unrecognized ID. Added a stamping rule: a publisher that sends the messages of several engines side by side MUST stamp each message with the ID assigned to the engine and the interface that it came from. No assignment changed.
 
 **1.9.0** — assigned Source ID `13` to the spot matching engine at Hyperliquid (`Hyperliquid Spot`). It shares ID `1`'s `Code`. Distinct from ID `1` under the first half of the engine rule, as ID `8` is from ID `6`: spot matches an exchange of two tokens settled at the match, and ID `1` matches margined perpetual contracts with funding and liquidation. No publisher stamps a spot pair under ID `1`, so the IDs do not overlap. Updated ID `1`'s row to point to the new ID. No existing assignment changed.
 

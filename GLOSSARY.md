@@ -16,7 +16,7 @@ This file is the authority. A definition here overrides any local one, wherever 
 |---|---|---|
 | **Venue** | The external exchange or market operator (Hyperliquid, Kalshi, Phoenix). One venue may run several matching engines and therefore hold several Source IDs. | A matching engine, a publisher, a host, a product line |
 | **Matching engine** | One matching domain at a venue: a set of instruments whose resting orders can match against one another, under one set of order-matching rules. Two domains are distinct engines where their rules differ, and equally where they match independently over disjoint instrument sets under identical rules. Hyperliquid native perps, each of the venue's HIP-3 builder DEXes, HIP-4 prediction markets, Kalshi events, and Kalshi perps are separate engines across two venues; the builder DEXes alone numbered ten on 17 September 2026, so the count is open rather than fixed. | A venue, a channel, a feed |
-| **Source ID** | The `u16` wire field naming the matching engine whose activity a message describes, assigned by the Source ID Registry. Present on every price and event message, and on `InstrumentDefinition` as of Schema Version 3. | A venue, a channel, a publisher instance, a host, a transport, a timestamp |
+| **Source ID** | The `u16` wire field naming the matching engine whose activity a message describes, or the aggregated book under the registry's exception, assigned by the Source ID Registry. Present on every price and event message, and on `InstrumentDefinition` as of Schema Version 3. | A venue, a channel, a publisher instance, a host, a transport, a timestamp |
 | **Aggregated book** | One book that a provider derives from the books of two or more matching engines, at any depth. No order rests in it, and it matches nothing. | A matching engine, a price level that sums several orders, a set of books sent side by side |
 | **Source ID Registry** | The assignment table in `sources/spec.md`. Sole authority. | Any copy of it |
 | **Registry mirror** | Any copy of the Source ID Registry outside `sources/spec.md` — a hardcoded table, or a config artifact a service loads at runtime. Derived, never authoritative. | The registry |
@@ -147,7 +147,7 @@ A `MAJOR` release is the expensive one, because prose, identifiers, and config k
 
 ### Changes
 
-**1.7.0** — defined **Aggregated book**, and recorded the Source ID Registry's exception for one: an aggregated book holds a Source ID of its own, which names the book and not an engine. The provider does not have to name the engines that feed the book. The **Venue**, **Source ID** and **Matching engine** definitions are unchanged.
+**1.7.0** — defined **Aggregated book**, and recorded the Source ID Registry's exception for one: an aggregated book holds a Source ID of its own, which names the book and not an engine. The provider does not have to name the engines that feed the book. The **Source ID** definition now includes the aggregated book. This is `MINOR` and not `MAJOR`, because every ID assigned before this release still names the same engine and no conforming text becomes wrong. The **Venue** and **Matching engine** definitions are unchanged.
 
 **1.6.0** — defined **Queue position**, the term that the market-by-order Queue Position rules use. New term only: no existing term or ban changes.
 
