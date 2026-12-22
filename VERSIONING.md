@@ -81,10 +81,11 @@ Across a `MAJOR` boundary there is no promise at all. A subscriber MUST validate
 
 Publishers MUST NOT emit a `Schema Version` other than the one their frames actually conform to.
 
-### One documented exception: the conformance validator
+### First exception: the conformance validator
 
 `tools/conformance` (`dz-conformance`) decodes more than one `MAJOR` version per
-feed, and is the only implementation permitted to. It is a validator, not a
+feed at any time. Outside a migration (next section), it is the only
+implementation permitted to. It is a validator, not a
 consumer: its job is to grade whatever a publisher emits, and the fleet it grades
 runs several `MAJOR` versions at once. A single-version build would need one
 pinned binary per venue, and a wrong pin misreads field offsets and reports a
@@ -96,10 +97,32 @@ offsets are `tools/conformance/engine/instrdef.go`. It accepts only versions wit
 transcribed from a released tag; it rejects every other version exactly as this
 section requires, including `2`, which no publisher deployed.
 
-This exception does not extend to production consumers. A subscriber decoding
-market data MUST still reject a `Schema Version` it does not implement, because a
-best-effort parse of a moved field yields plausible wrong prices rather than an
-error.
+This exception does not extend to production consumers, except during a
+migration as the next section allows. A subscriber decoding market data MUST
+still reject a `Schema Version` it does not implement, because a best-effort
+parse of a moved field yields plausible wrong prices rather than an error.
+
+### Second exception: a consumer during a migration
+
+A publisher cannot change `MAJOR` at the same time as every consumer of its
+feed. During the change, a production consumer MAY implement two `MAJOR`
+versions of one feed: the version its publishers emit now, and the version they
+move to. Each rule below applies.
+
+- The consumer MUST implement the layout of each version exactly, as written in
+  a released tag of that version.
+- The consumer MUST select the layout from the `Schema Version` of the datagram.
+  It MUST NOT select a layout from a `Message Length`, from the content of a
+  message, or from the address the datagram came from.
+- The consumer MUST reject a message whose `Message Length` is not the length
+  that the selected layout gives for its message type.
+- The consumer MUST reject every other `Schema Version`, as the section above
+  requires.
+- The consumer SHOULD remove the older version when no publisher it reads emits
+  that version.
+
+A consumer that guesses a layout, or that accepts a third version, is not in
+this exception.
 
 ---
 
