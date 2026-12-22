@@ -35,12 +35,12 @@ The current state of every feed:
 | [Top-of-Book & Trades](./top-of-book/spec.md) | `0x445A` | `3` | 3.3.0 |
 | [Midpoint](./midpoint/spec.md) | `0x4D44` | `3` | 3.1.0 |
 | [Market-by-Order](./market-by-order/spec.md) | `0x4444` | `3` | 3.8.0 |
-| [Market-by-Price](./market-by-price/spec.md) | `0x4442` | `3` | 3.3.0 |
+| [Market-by-Price](./market-by-price/spec.md) | `0x4442` | `3` | 3.3.1 |
 | [Order-Intent](./order-intent/spec.md) | `0x494F` | `3` | 3.2.0 |
 | [Perp Stats](./perp-stats/spec.md) | `0x4450` | `3` | 3.1.0 |
 | [Reference Data Distribution](./reference-data/spec.md) | *(host feed's)* | *(host feed's)* | 1.1.1 |
-| [Source ID Registry](./sources/spec.md) | *(none)* | *(none)* | 1.9.0 |
-| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.6.0 |
+| [Source ID Registry](./sources/spec.md) | *(none)* | *(none)* | 1.10.0 |
+| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.7.0 |
 
 Midpoint went from `1.1.0` to `3.0.0` when it adopted the shared 130-byte `InstrumentDefinition`. It has no `2.x` release. The byte equals the spec `MAJOR`, so the values need not be consecutive.
 
@@ -128,7 +128,7 @@ The conformance tool in [`tools/conformance`](./tools/conformance) is software, 
 Three documents here are not feed specs:
 
 - **[Reference Data Distribution](./reference-data/spec.md)** defines a mechanism that rides on a host feed's frame header. It has no `Magic` and no `Schema Version` of its own; frames carrying it are versioned by the host feed. It is versioned independently because a publisher and subscriber operating under the same version of the supplement interoperate regardless of which feed specs they implement.
-- **[Source ID Registry](./sources/spec.md)** is a registry with no wire format. Its version tracks the assignment set. Assigning a new Source ID is an additive change and therefore a `MINOR` bump, as is adding a column to the assignment table. Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, the registry has no mechanism by which a `MAJOR` bump could arise.
+- **[Source ID Registry](./sources/spec.md)** is a registry with no wire format. Its version tracks the assignment set. Assigning a new Source ID is an additive change and therefore a `MINOR` bump, as is adding a column to the assignment table or recording an exception to what a newly assigned ID can name. Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, the registry has no mechanism by which a `MAJOR` bump could arise.
 - **[Glossary](./GLOSSARY.md)** is the canonical vocabulary and has no wire format. Its version tracks the vocabulary, so that a spec or a repository can name the ruling it was written against. Defining a term, banning a word, or recording an exception is additive and therefore `MINOR`; redefining a term that conforming text already follows is `MAJOR`, because prose and identifiers in several repositories have to be revisited. Its own *Versioning* section states the rule.
 
 ---

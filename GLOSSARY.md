@@ -4,7 +4,7 @@ Canonical vocabulary for DoubleZero Edge market data.
 
 Use these words with these meanings in specs, docs, plans, comments, identifiers, CLI flags, config keys, metric names, and log fields. If a word you want is listed under [Banned](#banned-words), use the replacement.
 
-This document specifies version **1.6.0**: the terms defined below, the banned words, and their documented exceptions. See [Versioning](#versioning) for what a level means and what has changed.
+This document specifies version **1.7.0**: the terms defined below, the banned words, and their documented exceptions. See [Versioning](#versioning) for what a level means and what has changed.
 
 ## Precedence
 
@@ -16,7 +16,8 @@ This file is the authority. A definition here overrides any local one, wherever 
 |---|---|---|
 | **Venue** | The external exchange or market operator (Hyperliquid, Kalshi, Phoenix). One venue may run several matching engines and therefore hold several Source IDs. | A matching engine, a publisher, a host, a product line |
 | **Matching engine** | One matching domain at a venue: a set of instruments whose resting orders can match against one another, under one set of order-matching rules. Two domains are distinct engines where their rules differ, and equally where they match independently over disjoint instrument sets under identical rules. Hyperliquid native perps, each of the venue's HIP-3 builder DEXes, HIP-4 prediction markets, Kalshi events, and Kalshi perps are separate engines across two venues; the builder DEXes alone numbered ten on 17 September 2026, so the count is open rather than fixed. | A venue, a channel, a feed |
-| **Source ID** | The `u16` wire field naming the matching engine whose activity a message describes, assigned by the Source ID Registry. Present on every price and event message, and on `InstrumentDefinition` as of Schema Version 3. | A venue, a channel, a publisher instance, a host, a transport, a timestamp |
+| **Source ID** | The `u16` wire field naming the matching engine whose activity a message describes, or the aggregated book under the registry's exception, assigned by the Source ID Registry. Present on every price and event message, and on `InstrumentDefinition` as of Schema Version 3. | A venue, a channel, a publisher instance, a host, a transport, a timestamp |
+| **Aggregated book** | One book that a provider derives from the books of two or more matching engines, at any depth. No order rests in it, and it matches nothing. | A matching engine, a price level that sums several orders, a set of books sent side by side |
 | **Source ID Registry** | The assignment table in `sources/spec.md`. Sole authority. | Any copy of it |
 | **Registry mirror** | Any copy of the Source ID Registry outside `sources/spec.md` — a hardcoded table, or a config artifact a service loads at runtime. Derived, never authoritative. | The registry |
 | **Instrument** | One tradable entity, keyed by `Instrument ID` (`u32`), unique within a channel. | A symbol, a market, an asset |
@@ -25,7 +26,9 @@ This file is the authority. A definition here overrides any local one, wherever 
 
 Use `venue` for the external exchange. `exchange` is a synonym; prefer `venue`.
 
-**A Source ID identifies a matching engine, not a venue.** Split the ID wherever the microstructure or the logic governing how orders match differs, because that is the boundary a subscriber has to reason about: a venue name tells it nothing about how a book behaves. Split it equally where two instrument sets match independently of each other under the same rules, because identical rules running over disjoint books are still two books: each opens, halts and resets on its own schedule, its interface is versioned on its own schedule, and a subscriber holding a message from one learns nothing about the state of the other. One venue therefore holds as many Source IDs as it runs engines, and a new engine at a known venue is a new ID rather than a reuse of the venue's existing one. The Source ID Registry records one exception: an engine read through a second interface that differs in the fields a subscriber orders or deduplicates messages on holds a second ID, which still names that engine. Registry IDs are stable and never renumbered, so this only ever adds: an ID already assigned keeps meaning whichever engine has been publishing under it. Venues split their own engines on their own schedule, so treat the set as open and track it against each venue's roadmap rather than assuming today's list is final.
+**A Source ID identifies a matching engine, not a venue.** The two exceptions are given below. Split the ID wherever the microstructure or the logic governing how orders match differs, because that is the boundary a subscriber has to reason about: a venue name tells it nothing about how a book behaves. Split it equally where two instrument sets match independently of each other under the same rules, because identical rules running over disjoint books are still two books: each opens, halts and resets on its own schedule, its interface is versioned on its own schedule, and a subscriber holding a message from one learns nothing about the state of the other. One venue therefore holds as many Source IDs as it runs engines, and a new engine at a known venue is a new ID rather than a reuse of the venue's existing one. The Source ID Registry records two exceptions. An engine read through a second interface that differs in the fields a subscriber orders or deduplicates messages on holds a second ID, which still names that engine. An aggregated book holds an ID of its own, which names that book and not an engine. Registry IDs are stable and never renumbered, so this only ever adds: an ID already assigned keeps meaning whichever engine or aggregated book has been publishing under it. Venues split their own engines on their own schedule, so treat the set as open and track it against each venue's roadmap rather than assuming today's list is final.
+
+**An aggregated book is not a matching engine, and a provider does not become a venue by providing one.** The book takes a Source ID because no single engine's ID is true of it. The provider does not have to name the engines that feed the book, and a book whose engines are not named is still an aggregated book. The registry gives the provider's name in its `Venue` and `Code` columns for such a row. On such a row the two columns are a label for the provider. They do not say that the provider is a venue.
 
 **Independent matching is not the same as sharding.** A venue that spreads one instrument set across several processes for capacity, and can move an instrument between them, runs one engine published over several **channels**: the partition is a deployment detail and `Channel ID` already carries it. It is a second engine where the venue itself treats the boundary as durable, publishing the two as separate platforms with their own interface versions, trading calendars and session lifecycles, and no instrument crossing between them. Registry IDs are never renumbered, so read the venue's own treatment of the boundary rather than the current shape of its deployment.
 
@@ -120,8 +123,8 @@ Naming the family also repairs a strict-reading slip those two sentences carry. 
 
 | Qualified form | Means |
 |---|---|
-| `source_id` | Matching engine identity, as assigned by the Source ID Registry |
-| `source_ts` / `source_timestamp_ns` | The venue's own clock |
+| `source_id` | Matching engine identity, or aggregated book identity under the registry's exception, as assigned by the Source ID Registry |
+| `source_ts` / `source_timestamp_ns` | The venue's own clock. For an aggregated book, the clock that the registry section for its ID states |
 | `source IP address` | The layer-3 sender of a datagram |
 | `source publisher` | Which publisher a subscriber received given data from |
 | `upstream source` | The external vendor or venue API a publisher reads |
@@ -143,6 +146,8 @@ This glossary is versioned so that a spec, a repository, or a conformance pass c
 A `MAJOR` release is the expensive one, because prose, identifiers, and config keys across several repositories were written against the older ruling and each has to be revisited. Prefer recording an exception over redefining a term.
 
 ### Changes
+
+**1.7.0** — defined **Aggregated book**, and recorded the Source ID Registry's exception for one: an aggregated book holds a Source ID of its own, which names the book and not an engine. The provider does not have to name the engines that feed the book. The **Source ID** definition now includes the aggregated book. This is `MINOR` and not `MAJOR`, because every ID assigned before this release still names the same engine and no conforming text becomes wrong. The **Venue** and **Matching engine** definitions are unchanged.
 
 **1.6.0** — defined **Queue position**, the term that the market-by-order Queue Position rules use. New term only: no existing term or ban changes.
 

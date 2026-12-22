@@ -4,7 +4,7 @@ The DoubleZero Market-by-Price Feed is a wire format for price-aggregated (L2) b
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed, the DoubleZero Midpoint Feed, and the DoubleZero Market-by-Order Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades, the midpoint feed carries a single derived price per instrument, and the market-by-order feed carries the full resting-order population, this feed carries the aggregate resting quantity at every price level of each instrument — the price-aggregated projection of the same book the market-by-order feed carries order-by-order — plus a continuous in-band snapshot mechanism that lets subscribers bootstrap and recover from packet loss over multicast alone.
 
-This document specifies version **3.3.0**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
+This document specifies version **3.3.1**: the frame header, application message header, the message types sufficient to operate a working publisher and subscriber, and the sequence-number-anchored snapshot/delta recovery model that is the core of the design.
 
 ---
 
@@ -15,7 +15,7 @@ This document specifies version **3.3.0**: the frame header, application message
 3. **Schema-versioned.** The frame header carries a version byte. New fields append to messages; old decoders ignore trailing bytes. Unknown message types are skipped using the Message Length field.
 4. **Multicast-native.** UDP multicast delivery. One frame per UDP datagram. The protocol defines application messages only; transport, addressing, and group membership are out of scope.
 5. **Instrument-ID based.** Numeric `u32` IDs on the market data path. Human-readable strings only in reference data.
-6. **Source-attributed.** Every price-carrying message on the market data path carries a `u16` Source ID. With a single publisher this is redundant; with many it is essential. Snapshot-path messages omit it: within a channel instance, a snapshot group is scoped to one `(channel_id, instrument_id)`, which identifies one book from one matching engine. `Source ID` distinguishes matching engines, not channel instances; redundant instances of one channel emit the same values and are told apart by transport ([Redundant Channel Instances](#redundant-channel-instances)).
+6. **Source-attributed.** Every price-carrying message on the market data path carries a `u16` Source ID. With a single publisher this is redundant; with many it is essential. Snapshot-path messages omit it: within a channel instance, a snapshot group is scoped to one `(channel_id, instrument_id)`, which identifies one book. `Source ID` distinguishes matching engines, not channel instances; redundant instances of one channel emit the same values and are told apart by transport ([Redundant Channel Instances](#redundant-channel-instances)).
 7. **Domain-agnostic.** Anything with a two-sided book of resting limit orders — crypto spot, equities, futures, FX, prediction markets — is a valid instrument.
 8. **In-band recovery only.** Subscribers bootstrap and recover from packet loss via a continuous publisher-driven snapshot stream. No TCP replay, no out-of-band snapshot service, no subscriber-initiated requests.
 9. **Recovery blast radius minimised.** A single lost multicast packet invalidates only the specific instruments whose deltas were in the lost frame, not the whole channel. A per-instrument sequence number carried on every delta message lets subscribers localise the loss.
@@ -133,7 +133,7 @@ Operators running multiple publishers that share a single `source_id` (as define
 
 Within an instrument, a price level is identified by the tuple **`(Side, Price)`**. There is no positional level index in the addressing model: a level is never identified by its rank, and a subscriber MUST NOT key book state on rank. `Price` is interpreted using the instrument's `Price Exponent` from reference data.
 
-Within one channel instance, a `(channel_id, instrument_id)` identifies **one book from one matching engine**. A publisher MUST NOT emit level updates for a single `(channel, instrument)` under more than one `Source ID`; an instrument observed at two venues is two instruments with two `InstrumentDefinition` entries and two `instrument_id` values, not one `instrument_id` with two matching engines. Where several instances serve one channel redundantly, the full key is `(source IP address, channel_id, instrument_id)` — see [Redundant Channel Instances](#redundant-channel-instances).
+Within one channel instance, a `(channel_id, instrument_id)` identifies **one book**. A publisher MUST NOT emit level updates for a single `(channel, instrument)` under more than one `Source ID`; an instrument observed at two venues is two instruments with two `InstrumentDefinition` entries and two `instrument_id` values, not one `instrument_id` with two matching engines. Where several instances serve one channel redundantly, the full key is `(source IP address, channel_id, instrument_id)` — see [Redundant Channel Instances](#redundant-channel-instances).
 
 ### Redundant Channel Instances
 
@@ -922,7 +922,7 @@ The format is fixed-size and binary; parsing requires no allocation, no string h
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.3.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.3.1**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -936,6 +936,8 @@ Future `3.x` versions of this specification MAY, without a Schema Version bump:
 Existing field layouts and semantics will not change within the `3.x` line. A change that moves or resizes a field, alters a message length, or redefines existing semantics requires a MAJOR release and a Schema Version bump, which old decoders MUST reject rather than parse.
 
 ### Changes
+
+**3.3.1** — editorial. A `(channel_id, instrument_id)` identifies one book. The text said "one book from one matching engine", which did not fit an aggregated book under the exception in the [Source ID Registry](../sources/spec.md) `1.10.0`. The rule that one instrument has one `Source ID` is the same. No wire change.
 
 **3.3.0** — added Asset Class value `6` (Dated Future) to the value table, as top-of-book defines it. The top-of-book publisher rules for `Expiry` and `Settle Type` apply. Additive: receivers already MUST accept any `u8` and treat unknown values as `0`. No wire-layout change; Schema Version remains `3`. Also in this release: `char[N]` is UTF-8 text in place of ASCII, under the new [Text fields](#text-fields) rules. Every ASCII value stays valid. A publisher MUST write valid UTF-8, MUST truncate at a code point boundary and MUST NOT write `0x00` inside the text, and SHOULD write NFC. A decoder MUST accept bytes above `0x7F` and MUST NOT discard a message over invalid UTF-8. This is additive: it adds allowed values, and no field moves or changes size or meaning. A decoder that rejected bytes above `0x7F` must now accept them.
 
