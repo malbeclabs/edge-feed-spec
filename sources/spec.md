@@ -21,7 +21,7 @@ A Source ID identifies the **matching engine** whose activity the message descri
 
 The section for each such ID states whether the provider names the engines that feed the book. If the provider names them, the section says where the provider publishes the list, or lists them. A list in this registry changes when the set changes. If the provider does not name them, the section says so, and a subscriber MUST treat the engines as unknown. The section also states which clock gives `Source Timestamp`, and what the field carries when that clock is not available.
 
-This document specifies version **1.10.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
+This document specifies version **1.11.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
 ## Reserved Ranges
 
@@ -49,6 +49,7 @@ This document specifies version **1.10.0**: the reserved ranges, the current ass
 | `11` | EntropyIO | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | HIP-3 builder-deployed DEX. Matches the `io:`-prefixed perps, a set disjoint from ID `1`'s native perps and from the sets of IDs `7` and `12`. Shares ID `1`'s `Code`. See below. |
 | `12` | Paragon | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | HIP-3 builder-deployed DEX. Matches the `para:`-prefixed perps, a set disjoint from ID `1`'s native perps and from the sets of IDs `7` and `11`. Shares ID `1`'s `Code`. See below. |
 | `13` | Hyperliquid Spot | `HYPERLIQUID` | Hyperliquid | Spot | The spot matching engine at the venue that holds ID `1`. Different order-matching rules. Shares ID `1`'s `Code`. See below. |
+| `14` | Blocksize Aggregated Bid/Ask | `BLOCKSIZE` | Blocksize | Aggregated Book | An aggregated book that two or more matching engines feed. Not a matching engine. See below. |
 
 `Code` is the machine-readable short name **for the venue**. It matches the `Venue` column and takes the same name TradingView uses. Uppercase, never an abbreviation, each space and hyphen a single underscore. For an aggregated book, `Code` is the short name for the provider.
 
@@ -168,6 +169,12 @@ On 1 December 2026 the venue API listed 359 spot pairs over 523 tokens. 342 pair
 
 No publisher stamps a spot pair under ID `1`, so this ID does not overlap with ID `1`. No publisher stamps this ID today. Which instruments a publisher carries under it is a deployment concern and out of scope here.
 
+### ID `14` is the Blocksize aggregated book
+
+Two or more matching engines feed this aggregated book. The contributing matching engines are not named.
+
+`Source Timestamp` is the Unix-nanosecond reading of Blocksize's system wall clock when the newest input quote for the instrument was received. When that timestamp is unavailable, `Source Timestamp` is `0`.
+
 ## Adding a New Source ID
 
 To request a new Source ID, open a pull request against this file that:
@@ -186,6 +193,8 @@ Assigning a new Source ID is an additive change and is therefore a **MINOR** rel
 Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine or aggregated book; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version adds IDs that it has not seen, and can add rules for those IDs. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine or aggregated book rather than an error, exactly as if they were running against an older copy of this registry. An unrecognized ID can name an aggregated book, or a second interface of an engine that the subscriber knows. A subscriber therefore SHOULD NOT add its quantities to the quantities under any other ID, and SHOULD NOT merge its messages with messages under any other ID, until it knows what the ID names. This is a SHOULD NOT because subscribers of an earlier version did not have the rule. When the subscriber knows what the ID names, the rules for that ID apply.
 
 ### Changes
+
+**1.11.0** — assigned Source ID `14` to `Blocksize Aggregated Bid/Ask`, an aggregated book that two or more matching engines feed. It is the first ID under the exception for an aggregated book. Added the section for ID `14`, which states that the engines are not named and which clock gives `Source Timestamp`. No existing assignment changed.
 
 **1.10.0** — recorded a second exception to the rule that an ID names a matching engine: an aggregated book holds an ID of its own, and `Venue` and `Code` name its provider. The provider does not have to name the engines that feed the book. A subscriber that adds quantities across Source IDs can count the same resting orders twice if it does not recognize such an ID, so this release tells it not to add quantities under an unrecognized ID. Added a stamping rule: a publisher that sends the messages of several engines side by side MUST stamp each message with the ID assigned to the engine and the interface that it came from. No assignment changed.
 
