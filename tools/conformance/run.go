@@ -185,11 +185,15 @@ func reportCaptureLoss(src input.Source) uint64 {
 // before the first OrderReduce that the flag decides the exit code.
 //
 // The flags apply to the mbo feed only. On another feed the engine does not read
-// them, so the warning says so instead of a silent no-op.
+// them, so the warning says so instead of a silent no-op. On an mbo run,
+// --expect-queue-position needs no warning: with it unset, its rule is off.
 func reportDeclarationFlags(w io.Writer, cfg engine.Config) {
 	if cfg.Feed != core.FeedMBO {
 		if cfg.ExpectOrderReduce.Any() {
 			_, _ = fmt.Fprintf(w, "dz-conformance: WARNING --expect-order-reduce applies to the mbo feed only; this %s run ignores it\n", cfg.Feed)
+		}
+		if cfg.ExpectQueuePosition.Any() {
+			_, _ = fmt.Fprintf(w, "dz-conformance: WARNING --expect-queue-position applies to the mbo feed only; this %s run ignores it\n", cfg.Feed)
 		}
 		return
 	}

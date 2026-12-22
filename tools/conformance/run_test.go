@@ -572,4 +572,10 @@ func TestReportDeclarationFlags(t *testing.T) {
 			t.Errorf("feed %s, declared %v: got %q, want a warning with %q", tc.feed, tc.decl.Any(), got, tc.want)
 		}
 	}
+
+	var buf bytes.Buffer
+	reportDeclarationFlags(&buf, engine.Config{Feed: core.FeedMBP, ExpectOrderReduce: set, ExpectQueuePosition: set})
+	if got := buf.String(); !strings.Contains(got, "--expect-queue-position applies to the mbo feed only") {
+		t.Errorf("mbp run with --expect-queue-position: got %q, want the warning", got)
+	}
 }

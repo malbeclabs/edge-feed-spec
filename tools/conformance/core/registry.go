@@ -114,6 +114,9 @@ var Rules = []RuleMeta{
 	{"SNAP.ROUND_ROBIN_COVERS_MANIFEST", Should, 2, StateMBOInstance, mboOnly, false},
 	{"SNAP.CYCLE_PERIOD", Must, 2, StateInstanceCounters, mboOnly, true},
 	{"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", Must, 2, StateMBOInstance, mboOnly, false},
+	// Conditional: only a (channel, Source ID) that declares queue position
+	// (--expect-queue-position) gives the queue position on the wire.
+	{"SNAP.QUEUE_POSITION_MATCHES_DELTAS", Must, 2, StateMBOInstance, mboOnly, true},
 	{"RESET.SNAPSHOT_FOLLOWS", Must, 2, StateMBOInstance, mboOnly, false},
 	{"RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET", Must, 2, StateMBOInstance, mboOnly, false},
 	{"RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR", Must, 2, StateMBOInstance, mboOnly, false},
@@ -173,6 +176,8 @@ var conditionalExec = map[string]struct{}{
 	// exists and the delta side has been applied through the snapshot's K.
 	"MBP.SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT": {},
 	"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT":     {},
+	// It compares only where the book oracle compares.
+	"SNAP.QUEUE_POSITION_MATCHES_DELTAS": {},
 	// Snapshot-group structure: decided only when a group completes.
 	"MBP.SNAP.GROUP_STRUCTURE": {},
 	// Refdata-gated: need the instrument's definition before they can judge.
@@ -251,6 +256,7 @@ var snapshotDriven = map[string]struct{}{
 	"SNAP.LAST_INSTRUMENT_SEQ_CONSISTENT_WITH_DELTAS": {},
 	"SNAP.ORDER_PRICE_BOUND":                          {},
 	"SNAP.ORDER_SNAPSHOT_ID_MATCH":                    {},
+	"SNAP.QUEUE_POSITION_MATCHES_DELTAS":              {},
 	"SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT":        {},
 	"SNAP.SNAPSHOT_ID_MONOTONIC":                      {},
 	"SNAP.SNAPSHOT_ORDER_NO_DUP_ORDER_ID":             {},
