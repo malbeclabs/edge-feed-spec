@@ -2,20 +2,32 @@
 
 This supplement is the canonical registry of `Source ID` values carried in the `u16` Source ID field of DoubleZero Edge feed messages.
 
-A Source ID identifies the **matching engine** whose activity the message describes, as [GLOSSARY.md](../GLOSSARY.md) defines it. Every price message and every event message carries exactly one Source ID, as does every `InstrumentDefinition` from Schema Version 3 onward. The midpoint feed's `InstrumentDefinition` carries it from midpoint `3.0.0`; the 64-byte layout of midpoint `1.x` does not. IDs assigned here are stable: once allocated, an ID MUST NOT be reused for a different matching engine.
+A Source ID identifies the **matching engine** whose activity the message describes, as [GLOSSARY.md](../GLOSSARY.md) defines it. Every price message and every event message carries exactly one Source ID, as does every `InstrumentDefinition` from Schema Version 3 onward. The midpoint feed's `InstrumentDefinition` carries it from midpoint `3.0.0`; the 64-byte layout of midpoint `1.x` does not. IDs assigned here are stable: once allocated, an ID MUST NOT be reused for a different matching engine or a different aggregated book.
 
-**A Source ID names a matching engine, not a venue.** One venue may run several matching engines and therefore hold several Source IDs. Two engines are distinct where their order-matching rules differ, and equally where they match independently over disjoint instrument sets under identical rules; a capacity shard the venue can rebalance is a channel rather than an engine. [GLOSSARY.md](../GLOSSARY.md) carries the full test and is the authority for it. A new engine at an already-registered venue is a new ID rather than a reuse of that venue's existing one. Because IDs are never renumbered, this only ever adds, and an ID already assigned keeps meaning whichever engine has been publishing under it. Venues split their own engines on their own schedule, so treat the set as open rather than assuming the current table is final.
+**A Source ID names a matching engine, not a venue.** Two exceptions follow this paragraph. One venue may run several matching engines and therefore hold several Source IDs. Two engines are distinct where their order-matching rules differ, and equally where they match independently over disjoint instrument sets under identical rules; a capacity shard the venue can rebalance is a channel rather than an engine. [GLOSSARY.md](../GLOSSARY.md) carries the full test and is the authority for it. A new engine at an already-registered venue is a new ID rather than a reuse of that venue's existing one. Because IDs are never renumbered, this only ever adds, and an ID already assigned keeps meaning whichever engine has been publishing under it. Venues split their own engines on their own schedule, so treat the set as open rather than assuming the current table is final.
 
-**One exception: a second interface.** An engine holds a second ID where a publisher reads it through a different interface of the venue, and the two interfaces differ in the fields that a subscriber orders or deduplicates messages on, such as `Source Timestamp` or `Venue Update ID`, so that copies under one ID could not be arbitrated against each other. Other differences between two interfaces, such as an extra field, a different precision or a different latency, do not qualify. Each such ID names the engine and the interface, and its section says what the interface does not carry. Two such IDs describe the same books and the same instruments. A subscriber MUST NOT merge their messages as copies by `Source ID`, and MUST NOT read them as two engines. ID `10` is the only use of this exception, and its section gives the case.
+**First exception: a second interface.** An engine holds a second ID where a publisher reads it through a different interface of the venue, and the two interfaces differ in the fields that a subscriber orders or deduplicates messages on, such as `Source Timestamp` or `Venue Update ID`, so that copies under one ID could not be arbitrated against each other. Other differences between two interfaces, such as an extra field, a different precision or a different latency, do not qualify. Each such ID names the engine and the interface, and its section says what the interface does not carry. Two such IDs describe the same books and the same instruments. A subscriber MUST NOT merge their messages as copies by `Source ID`, and MUST NOT read them as two engines. ID `10` is the only use of this exception, and its section gives the case.
 
-This document specifies version **1.9.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
+**Second exception: an aggregated book.** An [aggregated book](../GLOSSARY.md) holds an ID of its own. The ID names the book, not a matching engine. The rules are:
+
+- The exception applies only where each message describes a book that a provider derives from two or more matching engines. A publisher that sends the messages of several engines side by side MUST stamp each message with the ID of its own engine.
+- Each aggregated book holds its own ID. A provider with two aggregated books holds two IDs.
+- The ID stays the same if the set of engines that feed the book changes.
+- `Venue` and `Code` name the provider that derives the book.
+- A subscriber MUST NOT read the ID as a matching engine.
+- A subscriber MUST NOT merge messages under the ID, as copies, with messages under the ID of an engine that feeds the book. It MUST NOT add the quantities of the two together, because the same resting orders can be in both.
+- Where a feed spec says that a `Source ID` names a matching engine, an ID under this exception names the aggregated book instead. Every other requirement of that feed spec still applies.
+
+The section for each such ID states which engines feed the book, or where the provider publishes that list. It also states whether the set can change, and what `Source Timestamp` carries.
+
+This document specifies version **1.10.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
 ## Reserved Ranges
 
 | Range | Purpose |
 |-------|---------|
 | `0` | Reserved. MUST NOT be used on the wire. |
-| `1` – `1023` | Production matching engines assigned in this registry. |
+| `1` – `1023` | Production matching engines and aggregated books assigned in this registry. |
 | `1024` – `32767` | Reserved for future assignment. |
 | `32768` – `65535` | Private / experimental. Publishers MAY use these for internal testing; subscribers MUST NOT assume any meaning. |
 
@@ -45,13 +57,13 @@ IDs `4` and `5` predate this rule and still carry engine-level Codes, `SETAI_FIN
 
 Downstream systems already carry these values, so this column documents what exists rather than introducing anything new. This registry is the authority for it; any table of these values held elsewhere is a [registry mirror](../GLOSSARY.md) and is derived, never authoritative.
 
-`Venue` is the external exchange or market operator running the engine, as [GLOSSARY.md](../GLOSSARY.md) defines it. It is recorded separately from `Name` so that several engines at one venue are legible as such, which is the case the `Name` column alone cannot show.
+`Venue` is the external exchange or market operator running the engine, as [GLOSSARY.md](../GLOSSARY.md) defines it. For an aggregated book, this column names the provider instead. It is recorded separately from `Name` so that several engines at one venue are legible as such, which is the case the `Name` column alone cannot show.
 
 Name the venue as TradingView does, where TradingView lists it. Its [data coverage list](https://www.tradingview.com/data-coverage/) is the reference. That is one fewer name for a subscriber to map. This governs `Venue` and `Code`, which carry the same name. TradingView has one name per venue and distinguishes products in the symbol, so it cannot name a matching engine, and neither column tries to: `Source ID` and `Name` do that.
 
 Note that `Venue` is deliberately not `Operator`. The glossary reserves **Operator** for the person or organization running a *publisher*, which is a different question from which exchange runs the engine, and one this registry does not currently record.
 
-`Name` on IDs `1` through `3` predates the rule that an ID names an engine, and each is currently the venue's name because each venue published one engine when its ID was assigned. Those names stand, because assigned rows are stable. A new row names the **engine**, not the venue, and where a venue runs more than one engine each engine takes its own row and its own `Name`, sharing the venue's uppercase `Code`.
+`Name` on IDs `1` through `3` predates the rule that an ID names an engine, and each is currently the venue's name because each venue published one engine when its ID was assigned. Those names stand, because assigned rows are stable. A new row names the **engine**, or the aggregated book, and not the venue. Where a venue runs more than one engine each engine takes its own row and its own `Name`, sharing the venue's uppercase `Code`.
 
 ### ID `3` carries two engines
 
@@ -113,7 +125,7 @@ No publisher stamps this ID today. Which instruments a publisher carries under i
 
 ### ID `10` is the engine that holds ID `8`, read through a second interface
 
-This ID is not a second engine. It names the spot engine that holds ID `8`, read through the venue's JSON market data interface, which needs no credential. ID `8`'s publishers read the binary SBE interface, which needs a key that the venue can revoke. This is the case the exception above exists for.
+This ID is not a second engine. It names the spot engine that holds ID `8`, read through the venue's JSON market data interface, which needs no credential. ID `8`'s publishers read the binary SBE interface, which needs a key that the venue can revoke. This is the case the exception for a second interface exists for.
 
 The two interfaces differ in the fields that a subscriber orders quotes on. The JSON best bid and offer carries no time, so a quote under this ID has `Source Timestamp` `0`. It carries the venue's book update counter, which a publisher writes as `Venue Update ID` (top-of-book `3.2.0`). The SBE best bid and offer carries a time in microseconds. Quotes under the two IDs therefore cannot be ordered against each other by `Source Timestamp`, and a subscriber that dedupes by `Source ID` would mix the two interfaces' limitations under one number.
 
@@ -161,18 +173,20 @@ To request a new Source ID, open a pull request against this file that:
 
 1. Adds a row to the **Assigned Source IDs** table with the next unused ID in the production range.
 2. Names the matching engine in `Name`, gives the venue's uppercase `Code`, names the exchange running it in `Venue`, and fills in `Kind` and (optionally) `Notes`. Where the venue already holds rows, the `Code` is the one those rows carry, where they agree; IDs `4` and `5` predate this rule and keep their engine-level Codes.
-3. States what makes the engine distinct from any already-registered engine at the same venue, where there is one. A second ID for an engine already registered states instead what its interface carries that the first does not, or the reverse, under the exception for a second interface.
+3. States what makes the engine distinct from any already-registered engine at the same venue, where there is one. A second ID for an engine already registered states instead what its interface carries that the first does not, or the reverse, under the exception for a second interface. An ID for an aggregated book states instead what the exception for an aggregated book requires, and its `Name`, `Code` and `Venue` follow that exception.
 4. Does not renumber, reorder, or remove existing rows.
 
 ## Versioning
 
 This registry is a supplement with no wire format of its own. It carries no `Magic` and no `Schema Version`; the `u16` Source ID field it governs is defined by each feed spec. Its version tracks the assignment set, independently of every feed spec. See the [Versioning Policy](../VERSIONING.md) for the full scheme.
 
-Assigning a new Source ID is an additive change and is therefore a **MINOR** release, as is adding a column to the assignment table. Editorial changes to the `Name`, `Code`, `Venue`, `Kind`, or `Notes` of an existing row, and changes to this document's prose, are **PATCH** releases.
+Assigning a new Source ID is an additive change and is therefore a **MINOR** release, as is adding a column to the assignment table or recording an exception to what an ID names. Editorial changes to the `Name`, `Code`, `Venue`, `Kind`, or `Notes` of an existing row, and editorial changes to this document's prose, are **PATCH** releases.
 
-Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version only adds IDs it has not seen. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine rather than an error, exactly as if they were running against an older copy of this registry.
+Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine or aggregated book; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version only adds IDs it has not seen. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine or aggregated book rather than an error, exactly as if they were running against an older copy of this registry.
 
 ### Changes
+
+**1.10.0** — recorded a second exception to the rule that an ID names a matching engine: an aggregated book holds an ID of its own, and `Venue` and `Code` name its provider. No assignment changed.
 
 **1.9.0** — assigned Source ID `13` to the spot matching engine at Hyperliquid (`Hyperliquid Spot`). It shares ID `1`'s `Code`. Distinct from ID `1` under the first half of the engine rule, as ID `8` is from ID `6`: spot matches an exchange of two tokens settled at the match, and ID `1` matches margined perpetual contracts with funding and liquidation. No publisher stamps a spot pair under ID `1`, so the IDs do not overlap. Updated ID `1`'s row to point to the new ID. No existing assignment changed.
 
