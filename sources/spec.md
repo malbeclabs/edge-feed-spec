@@ -12,13 +12,14 @@ A Source ID identifies the **matching engine** whose activity the message descri
 
 - The exception applies only where each message describes a book that a provider derives from two or more matching engines. A publisher that sends the messages of several engines side by side MUST stamp each message with the ID of its own engine.
 - Each aggregated book holds its own ID. A provider with two aggregated books holds two IDs.
+- The provider does not have to name the engines that feed the book. It MUST confirm that there are two or more.
 - The ID stays the same if the set of engines that feed the book changes.
 - `Venue` and `Code` name the provider that derives the book.
 - A subscriber MUST NOT read the ID as a matching engine.
-- A subscriber MUST NOT merge messages under the ID, as copies, with messages under the ID of an engine that feeds the book. It MUST NOT add the quantities of the two together, because the same resting orders can be in both.
+- A subscriber MUST NOT merge messages under the ID, as copies, with messages under any other ID. It MUST NOT add quantities under the ID to quantities under any other ID, because the same resting orders can be in both. These two rules do not depend on which engines feed the book, so a subscriber can obey them when the provider does not name the engines.
 - Where a feed spec says that a `Source ID` names a matching engine, an ID under this exception names the aggregated book instead. Every other requirement of that feed spec still applies.
 
-The section for each such ID states which engines feed the book, or where the provider publishes that list. It also states whether the set can change, and what `Source Timestamp` carries.
+The section for each such ID states whether the provider names the engines that feed the book. If the provider names them, the section lists them or says where the provider publishes the list. If the provider does not name them, the section says so, and a subscriber MUST treat the engines as unknown. The section also states what `Source Timestamp` carries.
 
 This document specifies version **1.10.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
