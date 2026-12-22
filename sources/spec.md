@@ -10,16 +10,16 @@ A Source ID identifies the **matching engine** whose activity the message descri
 
 **Second exception: an aggregated book.** An [aggregated book](../GLOSSARY.md) holds an ID of its own. The ID names the book, not a matching engine. The rules are:
 
-- The exception applies only to a book that a provider derives from two or more matching engines. Each price message, event message and `InstrumentDefinition` for that book carries its ID. A publisher that sends the messages of several engines side by side MUST stamp each message with the ID of its own engine.
+- The exception applies only to a book that a provider derives from two or more matching engines. Each message for that book that has a `Source ID` field carries the ID of the book. A publisher that sends the messages of several engines side by side MUST stamp each message with the ID assigned to the engine and the interface that it came from.
 - Each aggregated book holds its own ID. A provider with two aggregated books holds two IDs.
 - The provider does not have to name the engines that feed the book. It MUST confirm that there are two or more.
-- The ID stays the same if the set of engines that feed the book changes. It also stays the same while an outage leaves fewer than two engines. If the provider permanently derives the book from fewer than two engines, the publisher MUST stop stamping the ID, and the ID is not reused. The rules here apply to every message that carries the ID.
+- The ID stays the same if the set of engines that feed the book changes and two or more remain. It also stays the same while an outage leaves fewer than two engines. If the provider permanently derives the book from fewer than two engines, the publisher MUST stop publishing the book. It MUST NOT publish the book under the ID of the engine that remains, and the ID of the book is not reused. The rules here apply to every message that carries the ID.
 - `Name` names the book. `Venue` and `Code` name the provider that derives it.
 - A subscriber MUST NOT read the ID as a matching engine.
 - A subscriber MUST NOT merge messages under the ID, as copies, with messages under any other ID. It MUST NOT add quantities under the ID to quantities under any other ID, because the same resting orders can be in both. These two rules do not depend on which engines feed the book, so a subscriber can obey them when the provider does not name the engines.
 - Where a feed spec says that a `Source ID` names a matching engine, an ID under this exception names the aggregated book instead. Every other requirement of that feed spec still applies.
 
-The section for each such ID states whether the provider names the engines that feed the book. If the provider names them, the section says where the provider publishes the list, or lists them. A list in this registry changes when the set changes. If the provider does not name them, the section says so, and a subscriber MUST treat the engines as unknown. The section also states what `Source Timestamp` carries.
+The section for each such ID states whether the provider names the engines that feed the book. If the provider names them, the section says where the provider publishes the list, or lists them. A list in this registry changes when the set changes. If the provider does not name them, the section says so, and a subscriber MUST treat the engines as unknown. The section also states which clock `Source Timestamp` carries: the provider's clock, or the clock of a venue whose engine feeds the book.
 
 This document specifies version **1.10.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
@@ -173,7 +173,7 @@ No publisher stamps a spot pair under ID `1`, so this ID does not overlap with I
 To request a new Source ID, open a pull request against this file that:
 
 1. Adds a row to the **Assigned Source IDs** table with the next unused ID in the production range.
-2. For a matching engine: names the engine in `Name`, gives the venue's uppercase `Code`, names the exchange running it in `Venue`, and fills in `Kind` and (optionally) `Notes`. Where the venue already holds rows, the `Code` is the one those rows carry, where they agree; IDs `4` and `5` predate this rule and keep their engine-level Codes. For an aggregated book: names the book in `Name`, names the provider in `Venue` and `Code`, and fills in `Kind` and (optionally) `Notes`.
+2. For a matching engine: names the engine in `Name`, gives the venue's uppercase `Code`, names the exchange running it in `Venue`, and fills in `Kind` and (optionally) `Notes`. Where the venue already holds rows, the `Code` is the one those rows carry, where they agree; IDs `4` and `5` predate this rule and keep their engine-level Codes. For an aggregated book: names the book in `Name`, names the provider in `Venue`, gives the provider's uppercase `Code`, and fills in `Kind` and (optionally) `Notes`. Where the provider already holds rows, the `Code` is the one those rows carry.
 3. States what makes the engine distinct from any already-registered engine at the same venue, where there is one. A second ID for an engine already registered states instead what its interface carries that the first does not, or the reverse, under the exception for a second interface. An ID for an aggregated book states instead that two or more engines feed the book, and adds the section that the exception for an aggregated book requires.
 4. Does not renumber, reorder, or remove existing rows.
 
