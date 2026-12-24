@@ -261,7 +261,7 @@ A publisher that takes the price from the last trade MUST send method `4`. It MU
 Method `6` combines the mids of several books into one price.
 
 - A publisher MUST send method `6` only under the Source ID of an [aggregated book](../sources/spec.md).
-- `mid_e` is the mid of book `e`, one of the books that feed the aggregated book. For a CLOB book, the mid is `(best_bid + best_ask) / 2`. For an AMM book, the mid is the price that the AMM's state gives for a marginal trade.
+- `mid_e` is the mid of book `e`, one of the books that feed the aggregated book. For a CLOB book, the mid is `(best_bid + best_ask) / 2`. For an AMM book, the mid is the price that the AMM's state gives for a marginal trade, unless the registry section of the Source ID defines the mid of an AMM book. The section then states it.
 - `w_e` is the weight of book `e`. The registry section of the Source ID states the weights. It also states which books the price leaves out, and how the publisher converts a mid to the quote asset of the instrument, if it converts mids.
 - A book with liquidity on one side only has no mid, and the price does not use it. So bit 1 (one-sided) is `0`.
 - Bit 2 (crossed-or-locked) is `1` if a CLOB book that the price uses had `best_bid >= best_ask`.
@@ -274,6 +274,7 @@ For method `5`:
 - `Window` MUST NOT be `0`.
 - The window is the interval `(Input Timestamp − W, Input Timestamp]`, where `W` is `Window × 1,000,000` nanoseconds.
 - A trade is in the window if its venue timestamp is in this interval. The start is exclusive. The end is inclusive.
+- Under a Source ID for aggregated trades, the [registry](../sources/spec.md) states which trades are in the window.
 - `Volume` is the sum of `trade_qty` over the trades in the window.
 - If the window has no trades, `Volume` is `0` and the publisher carries over the last `Price`. The publisher MUST set the `synthetic` bit.
 - If the window has no trades and there is no last `Price`, the publisher MUST NOT send a `Midpoint` with method `5` for the instrument. This occurs before the first trade of the instrument.
@@ -370,7 +371,7 @@ Existing field layouts and semantics will not change within the `3.x` line. A ch
 
 ### Changes
 
-**3.2.0** — added Method `6` (Cross-Book Weighted Mid), a book method: a weighted mean of the mids of the books that feed an aggregated book. For an AMM book, the mid is the price that its state gives for a marginal trade. The registry section of the Source ID states the weights, the books that the price leaves out, and any conversion. A publisher sends method `6` only under the Source ID of an aggregated book. Additive: receivers already MUST accept any `u8` in `Method` and treat an unknown non-zero value as `255`. No wire-layout change; Schema Version remains `3`.
+**3.2.0** — added Method `6` (Cross-Book Weighted Mid), a book method: a weighted mean of the mids of the books that feed an aggregated book. For an AMM book, the mid is the price that its state gives for a marginal trade, unless the registry section of the Source ID defines it. The registry section of the Source ID states the weights, the books that the price leaves out, and any conversion. A publisher sends method `6` only under the Source ID of an aggregated book. The *Window* section now says that, under a Source ID for aggregated trades, the registry states which trades are in the window. Additive: receivers already MUST accept any `u8` in `Method` and treat an unknown non-zero value as `255`. No wire-layout change; Schema Version remains `3`.
 
 **3.1.0** — added Asset Class value `6` (Dated Future) to the value table, as top-of-book defines it. A publisher that sends `6` MUST set a non-zero `Expiry`. The top-of-book `Settle Type` rule does not apply, because this feed fixes `Settle Type` at `0`. Additive: receivers already MUST accept any `u8` and treat unknown values as `0`. No wire-layout change; Schema Version remains `3`. Also in this release: `char[N]` is UTF-8 text in place of ASCII, under the new [Text fields](#text-fields) rules. Every ASCII value stays valid. A publisher MUST write valid UTF-8, MUST truncate at a code point boundary and MUST NOT write `0x00` inside the text, and SHOULD write NFC. A decoder MUST accept bytes above `0x7F` and MUST NOT discard a message over invalid UTF-8. This is additive: it adds allowed values, and no field moves or changes size or meaning. A decoder that rejected bytes above `0x7F` must now accept them.
 
