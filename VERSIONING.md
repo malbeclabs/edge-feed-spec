@@ -33,14 +33,14 @@ The current state of every feed:
 | Spec | Frame `Magic` | `Schema Version` | Version |
 |------|---------------|------------------|---------|
 | [Top-of-Book & Trades](./top-of-book/spec.md) | `0x445A` | `3` | 3.3.0 |
-| [Midpoint](./midpoint/spec.md) | `0x4D44` | `3` | 3.1.0 |
+| [Midpoint](./midpoint/spec.md) | `0x4D44` | `3` | 3.2.0 |
 | [Market-by-Order](./market-by-order/spec.md) | `0x4444` | `3` | 3.8.0 |
 | [Market-by-Price](./market-by-price/spec.md) | `0x4442` | `3` | 3.3.1 |
 | [Order-Intent](./order-intent/spec.md) | `0x494F` | `3` | 3.2.0 |
 | [Perp Stats](./perp-stats/spec.md) | `0x4450` | `3` | 3.1.0 |
 | [Reference Data Distribution](./reference-data/spec.md) | *(host feed's)* | *(host feed's)* | 1.1.1 |
-| [Source ID Registry](./sources/spec.md) | *(none)* | *(none)* | 1.11.0 |
-| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.7.0 |
+| [Source ID Registry](./sources/spec.md) | *(none)* | *(none)* | 1.12.0 |
+| [Glossary](./GLOSSARY.md) | *(none)* | *(none)* | 1.8.0 |
 
 Midpoint went from `1.1.0` to `3.0.0` when it adopted the shared 130-byte `InstrumentDefinition`. It has no `2.x` release. The byte equals the spec `MAJOR`, so the values need not be consecutive.
 

@@ -2,7 +2,7 @@
 
 This supplement is the canonical registry of `Source ID` values carried in the `u16` Source ID field of DoubleZero Edge feed messages.
 
-A Source ID identifies the **matching engine** whose activity the message describes, as [GLOSSARY.md](../GLOSSARY.md) defines it. An ID for an aggregated book is an exception, and the rules for it are below. Every price message and every event message carries exactly one Source ID, as does every `InstrumentDefinition` from Schema Version 3 onward. The midpoint feed's `InstrumentDefinition` carries it from midpoint `3.0.0`; the 64-byte layout of midpoint `1.x` does not. IDs assigned here are stable: once allocated, an ID MUST NOT be reused for a different matching engine or a different aggregated book.
+A Source ID identifies the **matching engine** whose activity the message describes, as [GLOSSARY.md](../GLOSSARY.md) defines it. An ID for an aggregated book or for aggregated trades is an exception, and the rules for it are below. Every price message and every event message carries exactly one Source ID, as does every `InstrumentDefinition` from Schema Version 3 onward. The midpoint feed's `InstrumentDefinition` carries it from midpoint `3.0.0`; the 64-byte layout of midpoint `1.x` does not. IDs assigned here are stable: once allocated, an ID MUST NOT be reused for a different matching engine, aggregated book or set of aggregated trades.
 
 **A Source ID names a matching engine, not a venue.** Two exceptions follow this paragraph. One venue may run several matching engines and therefore hold several Source IDs. Two engines are distinct where their order-matching rules differ, and equally where they match independently over disjoint instrument sets under identical rules; a capacity shard the venue can rebalance is a channel rather than an engine. [GLOSSARY.md](../GLOSSARY.md) carries the full test and is the authority for it. A new engine at an already-registered venue is a new ID rather than a reuse of that venue's existing one. Because IDs are never renumbered, this only ever adds, and an ID already assigned keeps meaning whichever engine has been publishing under it. Venues split their own engines on their own schedule, so treat the set as open rather than assuming the current table is final.
 
@@ -19,16 +19,21 @@ A Source ID identifies the **matching engine** whose activity the message descri
 - A subscriber MUST NOT merge messages under the ID, as copies, with messages under any other ID. It MUST NOT add quantities under the ID to quantities under any other ID, because the same resting orders can be in both. These two rules do not depend on which engines feed the book, so a subscriber can obey them when the provider does not name the engines.
 - Where a feed spec says that a `Source ID` names a matching engine, an ID under this exception names the aggregated book instead. Every other requirement of that feed spec still applies.
 
+**Aggregated trades.** The same exception applies to [aggregated trades](../GLOSSARY.md): the trades of two or more matching engines that a provider combines into one price, such as a VWAP over several venues. The provider derives no book from them. The rules above apply to them, with "aggregated trades" in place of "aggregated book". In addition:
+
+- An ID for aggregated trades is valid only on the midpoint feed, and only with a trade method.
+- Where the midpoint feed says "the trades in the window", under such an ID it means the trades of the engines that feed the ID that the provider's rules admit. The section for the ID states those rules.
+
 The section for each such ID states whether the provider names the engines that feed the book. If the provider names them, the section says where the provider publishes the list, or lists them. A list in this registry changes when the set changes. If the provider does not name them, the section says so, and a subscriber MUST treat the engines as unknown. The section also states which clock gives `Source Timestamp`, and what the field carries when that clock is not available.
 
-This document specifies version **1.11.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
+This document specifies version **1.12.0**: the reserved ranges, the current assignment set, and the process for requesting a new ID.
 
 ## Reserved Ranges
 
 | Range | Purpose |
 |-------|---------|
 | `0` | Reserved. MUST NOT be used on the wire. |
-| `1` – `1023` | Production matching engines and aggregated books assigned in this registry. |
+| `1` – `1023` | Production matching engines, aggregated books and aggregated trades assigned in this registry. |
 | `1024` – `32767` | Reserved for future assignment. |
 | `32768` – `65535` | Private / experimental. Publishers MAY use these for internal testing; subscribers MUST NOT assume any meaning. |
 
@@ -50,22 +55,24 @@ This document specifies version **1.11.0**: the reserved ranges, the current ass
 | `12` | Paragon | `HYPERLIQUID` | Hyperliquid | Perpetual DEX | HIP-3 builder-deployed DEX. Matches the `para:`-prefixed perps, a set disjoint from ID `1`'s native perps and from the sets of IDs `7` and `11`. Shares ID `1`'s `Code`. See below. |
 | `13` | Hyperliquid Spot | `HYPERLIQUID` | Hyperliquid | Spot | The spot matching engine at the venue that holds ID `1`. Different order-matching rules. Shares ID `1`'s `Code`. See below. |
 | `14` | Blocksize Aggregated Bid/Ask | `BLOCKSIZE` | Blocksize | Aggregated Book | An aggregated book that two or more matching engines feed. Not a matching engine. See below. |
+| `15` | Blocksize Real-Time VWAP | `BLOCKSIZE` | Blocksize | Aggregated Trades | The trades of two or more matching engines, combined into a midpoint method `5` price. Not a matching engine. See below. |
+| `16` | Blocksize Aggregated DEX Book | `BLOCKSIZE` | Blocksize | Aggregated Book | An aggregated book that the books of two or more decentralized exchanges feed, for midpoint method `6`. Not a matching engine. See below. |
 
-`Code` is the machine-readable short name **for the venue**. It matches the `Venue` column and takes the same name TradingView uses. Uppercase, never an abbreviation, each space and hyphen a single underscore. For an aggregated book, `Code` is the short name for the provider.
+`Code` is the machine-readable short name **for the venue**. It matches the `Venue` column and takes the same name TradingView uses. Uppercase, never an abbreviation, each space and hyphen a single underscore. For an aggregated book or aggregated trades, `Code` is the short name for the provider.
 
-**Several matching engines at one venue share a `Code`.** It names the venue, not the engine, so `Code` alone cannot key an engine: `Source ID` is the engine key, and anything carrying `Code` as a stable identifier — a metric label value, a composed product identifier — needs `source_id` beside it to name an engine. `Name` is where a human reader tells two engines apart. `Source ID` is the key for an aggregated book in the same way.
+**Several matching engines at one venue share a `Code`.** It names the venue, not the engine, so `Code` alone cannot key an engine: `Source ID` is the engine key, and anything carrying `Code` as a stable identifier — a metric label value, a composed product identifier — needs `source_id` beside it to name an engine. `Name` is where a human reader tells two engines apart. `Source ID` is the key for an aggregated book or aggregated trades in the same way.
 
 IDs `4` and `5` predate this rule and still carry engine-level Codes, `SETAI_FINANCIALS` and `SETAI_COMMODITIES`. They are left alone here: a `Code` already in use downstream cannot be changed without coordinating with whoever carries it.
 
 Downstream systems already carry these values, so this column documents what exists rather than introducing anything new. This registry is the authority for it; any table of these values held elsewhere is a [registry mirror](../GLOSSARY.md) and is derived, never authoritative.
 
-`Venue` is the external exchange or market operator running the engine, as [GLOSSARY.md](../GLOSSARY.md) defines it. For an aggregated book, this column names the provider instead. It is recorded separately from `Name` so that several engines at one venue are legible as such, which is the case the `Name` column alone cannot show.
+`Venue` is the external exchange or market operator running the engine, as [GLOSSARY.md](../GLOSSARY.md) defines it. For an aggregated book or aggregated trades, this column names the provider instead. It is recorded separately from `Name` so that several engines at one venue are legible as such, which is the case the `Name` column alone cannot show.
 
-Name the venue as TradingView does, where TradingView lists it. Its [data coverage list](https://www.tradingview.com/data-coverage/) is the reference. That is one fewer name for a subscriber to map. This governs `Venue` and `Code`, which carry the same name. TradingView has one name per venue and distinguishes products in the symbol, so it cannot name a matching engine, and neither column tries to: `Source ID` and `Name` do that. If TradingView does not list the provider of an aggregated book, use the name that the provider uses for itself.
+Name the venue as TradingView does, where TradingView lists it. Its [data coverage list](https://www.tradingview.com/data-coverage/) is the reference. That is one fewer name for a subscriber to map. This governs `Venue` and `Code`, which carry the same name. TradingView has one name per venue and distinguishes products in the symbol, so it cannot name a matching engine, and neither column tries to: `Source ID` and `Name` do that. If TradingView does not list the provider of an aggregated book or aggregated trades, use the name that the provider uses for itself.
 
 Note that `Venue` is deliberately not `Operator`. The glossary reserves **Operator** for the person or organization running a *publisher*, which is a different question from which exchange runs the engine, and one this registry does not currently record.
 
-`Name` on IDs `1` through `3` predates the rule that an ID names an engine, and each is currently the venue's name because each venue published one engine when its ID was assigned. Those names stand, because assigned rows are stable. A new row names the **engine**, or the aggregated book, and not the venue. Where a venue runs more than one engine each engine takes its own row and its own `Name`, sharing the venue's uppercase `Code`.
+`Name` on IDs `1` through `3` predates the rule that an ID names an engine, and each is currently the venue's name because each venue published one engine when its ID was assigned. Those names stand, because assigned rows are stable. A new row names the **engine**, the aggregated book or the aggregated trades, and not the venue. Where a venue runs more than one engine each engine takes its own row and its own `Name`, sharing the venue's uppercase `Code`.
 
 ### ID `3` carries two engines
 
@@ -175,13 +182,36 @@ Two or more matching engines feed this aggregated book. The contributing matchin
 
 `Source Timestamp` is the Unix-nanosecond reading of Blocksize's system wall clock when the newest input quote for the instrument was received. When that timestamp is unavailable, `Source Timestamp` is `0`.
 
+### ID `15` is the Blocksize Real-Time VWAP
+
+Blocksize combines the trades of two or more spot matching engines into one VWAP for each instrument. Every price under this ID uses midpoint method `5`. The engines are at centralized and decentralized exchanges. Blocksize does not name them. Blocksize describes the method in its [Real-Time VWAP Methodology](https://blocksize.info/market-data/methodology/real-time-vwap/). This section does not state the thresholds of the filters or of the window.
+
+- **Admitted trades.** A trade with the base asset and the quote asset of the instrument. Blocksize also admits a trade against a stand-in for the quote asset. For USD, the stand-ins are USDT, USDC, USDG and USDON. Blocksize admits a trade in a wrapped asset, such as WETH or WBTC, as a trade in the asset that it wraps.
+- **Conversion.** Blocksize converts the price of a USDT, USDC or USDG trade to USD with its own VWAP of that asset against USD. It does not convert the price of a USDON trade or of a trade in a wrapped asset.
+- **Trades left out.** A price filter leaves out a trade with a price far from the mean price of the trades in the window. An exchange filter then leaves out all trades of one engine when the VWAP of that engine is far from the VWAP of the others. The exchange filter does not run when fewer than three engines have trades in the window, or when it finds more than one such engine. Neither filter runs when the window has too few trades or too little volume. The price then uses every admitted trade in the window.
+- **Window.** The price uses the newest admitted trades. Blocksize drops the oldest trade from the window while the window still has the minimum number of trades and the minimum volume. The window also has a maximum age and a maximum number of trades. So the length of the window changes from message to message, and `Window` states it for each price. "The trades in the window" means the trades that the price uses, and `Volume` is the sum of their quantities.
+- **Input Timestamp** is the venue timestamp of the newest trade that the price uses, on the clock of that venue. The engines do not share one clock. The publisher does not send a price without that timestamp.
+- **InstrumentDefinition.** `Market Model` is `0` (Unknown), because the engines include CLOB and AMM engines. `Tick Size` is `0`.
+
+### ID `16` is the Blocksize aggregated DEX book
+
+Blocksize derives this aggregated book from the books of two or more matching engines at decentralized exchanges on several chains. Most of the engines are AMMs, and the state of an AMM pool is its book. Blocksize does not name the engines. Every price under this ID uses midpoint method `6`. This section does not state the thresholds of the bands or of the distance from the reference price.
+
+- **Mids.** For an AMM pool, Blocksize reads the mid from the pool's state at the newest block that it processed for that chain. For some AMMs, Blocksize reads the price of a small trade, which includes the AMM's fee. For a CLOB, Blocksize uses the mid price that the venue publishes.
+- **Conversion.** The mid of a pool is in the pool's quote token. Blocksize converts it to the quote asset of the instrument with the [Blocksize Real-Time VWAP](#id-15-is-the-blocksize-real-time-vwap) of the quote token. If that VWAP is stale, or far from the CoinGecko price, Blocksize uses the CoinGecko price.
+- **Weights.** The weight of a pool is its trading volume in USD over the previous 24 hours, from GeckoTerminal. If that volume is `0`, the weight is the pool's reserve in USD. Blocksize updates the weights once a day.
+- **Books left out.** The price leaves out a pool with no weight. It leaves out a pool whose converted mid is far from the reference price of the base asset, which is the Blocksize Real-Time VWAP or the CoinGecko price. It leaves out a pool whose mid is outside both a fixed band and an adaptive band around the weighted median of recent pool mids. On an EVM chain, it leaves out a pool that Blocksize could not read at the current block.
+- **Other chains.** Blocksize computes a price when a block arrives on any chain where the instrument has pools. A pool on another chain keeps its last mid until the next block on that chain.
+- **Input Timestamp** is the Unix-nanosecond reading of Blocksize's system wall clock when it received the newest block whose pool state the price uses. For a CLOB, it is the time Blocksize read the mid. When that time is not available, the publisher does not send a price.
+- **InstrumentDefinition.** `Market Model` is `0` (Unknown), because the engines include AMM and CLOB engines. `Tick Size` is `0`.
+
 ## Adding a New Source ID
 
 To request a new Source ID, open a pull request against this file that:
 
 1. Adds a row to the **Assigned Source IDs** table with the next unused ID in the production range.
-2. For a matching engine: names the engine in `Name`, gives the venue's uppercase `Code`, names the exchange running it in `Venue`, and fills in `Kind` and (optionally) `Notes`. Where the venue already holds rows, the `Code` is the one those rows carry, where they agree; IDs `4` and `5` predate this rule and keep their engine-level Codes. For an aggregated book: names the book in `Name`, names the provider in `Venue`, gives the provider's uppercase `Code`, and fills in `Kind` and (optionally) `Notes`. Where the provider already holds rows, the `Code` is the one those rows carry, where they agree.
-3. States what makes the engine distinct from any already-registered engine at the same venue, where there is one. A second ID for an engine already registered states instead what its interface carries that the first does not, or the reverse, under the exception for a second interface. An ID for an aggregated book states instead that two or more engines feed the book, and adds the section that the exception for an aggregated book requires.
+2. For a matching engine: names the engine in `Name`, gives the venue's uppercase `Code`, names the exchange running it in `Venue`, and fills in `Kind` and (optionally) `Notes`. Where the venue already holds rows, the `Code` is the one those rows carry, where they agree; IDs `4` and `5` predate this rule and keep their engine-level Codes. For an aggregated book or aggregated trades: names the book or the trades in `Name`, names the provider in `Venue`, gives the provider's uppercase `Code`, and fills in `Kind` and (optionally) `Notes`. Where the provider already holds rows, the `Code` is the one those rows carry, where they agree.
+3. States what makes the engine distinct from any already-registered engine at the same venue, where there is one. A second ID for an engine already registered states instead what its interface carries that the first does not, or the reverse, under the exception for a second interface. An ID for an aggregated book or aggregated trades states instead that two or more engines feed it, and adds the section that the exception requires.
 4. Does not renumber, reorder, or remove existing rows.
 
 ## Versioning
@@ -190,9 +220,11 @@ This registry is a supplement with no wire format of its own. It carries no `Mag
 
 Assigning a new Source ID is an additive change and is therefore a **MINOR** release, as is adding a column to the assignment table or recording an exception to what a newly assigned ID can name. The meaning of an ID already assigned does not change. Editorial changes to the `Name`, `Code`, `Venue`, `Kind`, or `Notes` of an existing row, updates to the facts in the section of an existing ID, and editorial changes to this document's prose, are **PATCH** releases.
 
-Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine or aggregated book; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version adds IDs that it has not seen, and can add rules for those IDs. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine or aggregated book rather than an error, exactly as if they were running against an older copy of this registry. An unrecognized ID can name an aggregated book, or a second interface of an engine that the subscriber knows. A subscriber therefore SHOULD NOT add its quantities to the quantities under any other ID, and SHOULD NOT merge its messages with messages under any other ID, until it knows what the ID names. This is a SHOULD NOT because subscribers of an earlier version did not have the rule. When the subscriber knows what the ID names, the rules for that ID apply.
+Because assigned IDs are stable and MUST NOT be renumbered, reordered, removed, or reused, this registry has no mechanism by which a MAJOR release could arise. A subscriber pinned to any `1.x` version of this registry will find that every ID it knows still names the same matching engine, aggregated book or aggregated trades; the set of instruments a publisher stamps with it is a deployment concern and may be corrected. A later version adds IDs that it has not seen, and can add rules for those IDs. Subscribers MUST treat an unrecognized Source ID as an unknown matching engine, aggregated book or aggregated trades rather than an error, exactly as if they were running against an older copy of this registry. An unrecognized ID can name an aggregated book, aggregated trades, or a second interface of an engine that the subscriber knows. A subscriber therefore SHOULD NOT add its quantities to the quantities under any other ID, and SHOULD NOT merge its messages with messages under any other ID, until it knows what the ID names. This is a SHOULD NOT because subscribers of an earlier version did not have the rule. When the subscriber knows what the ID names, the rules for that ID apply.
 
 ### Changes
+
+**1.12.0** — extended the exception for an aggregated book to aggregated trades: the trades of two or more matching engines that a provider combines into one price on the midpoint feed. Such an ID is valid only with a trade method. Under it, "the trades in the window" of midpoint method `5` means the trades that the provider's rules admit. Assigned Source ID `15` to `Blocksize Real-Time VWAP`, the first ID under the extension, and Source ID `16` to `Blocksize Aggregated DEX Book`, an aggregated book that the books of two or more decentralized exchanges feed, for midpoint method `6`. Added the section for each ID. The rules for the `Code`, `Venue` and `Name` columns and the compatibility paragraph now name aggregated trades too. No existing assignment changed.
 
 **1.11.0** — assigned Source ID `14` to `Blocksize Aggregated Bid/Ask`, an aggregated book that two or more matching engines feed. It is the first ID under the exception for an aggregated book. Added the section for ID `14`, which states that the engines are not named and which clock gives `Source Timestamp`. No existing assignment changed.
 

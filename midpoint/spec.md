@@ -4,7 +4,7 @@ The DoubleZero Midpoint Feed is a wire format for single-value derived prices de
 
 This is a sibling protocol to the DoubleZero Top-of-Book & Trades Feed, not a layer on top. Where the top-of-book feed carries two-sided BBO data and trades, the midpoint feed carries a single derived price plus the provenance needed to interpret it. A publisher MAY operate both feeds for the same set of instruments; subscribers MAY consume one without the other.
 
-This document specifies version **3.1.0**: the frame header, application message header, and the message types sufficient to operate a working midpoint publisher and subscriber.
+This document specifies version **3.2.0**: the frame header, application message header, and the message types sufficient to operate a working midpoint publisher and subscriber.
 
 ---
 
@@ -249,11 +249,23 @@ The core message. A single derived price with explicit provenance.
 | 3 | Weighted Mid | book | Depth-weighted across multiple price levels; the depth and weighting are publisher-defined |
 | 4 | Last-Trade Fallback | trade | The most recent trade price, used when the book is one-sided or empty |
 | 5 | VWAP | trade | `Σ(trade_price × trade_qty) / Σ trade_qty` over the trades in the window |
+| 6 | Cross-Book Weighted Mid | book | `Σ(w_e × mid_e) / Σ w_e` over the books that feed an aggregated book. See *Method 6* |
 | 255 | Custom | — | Publisher-specific; documented out of band |
 
 Publishers SHOULD use the most accurate value available; receivers MUST accept any `u8` value and treat unknown non-zero values as `255` (Custom).
 
 A publisher that takes the price from the last trade MUST send method `4`. It MUST NOT send a book method for that price.
+
+#### Method 6
+
+Method `6` combines the mids of several books into one price.
+
+- A publisher MUST send method `6` only under the Source ID of an [aggregated book](../sources/spec.md).
+- `mid_e` is the mid of book `e`, one of the books that feed the aggregated book. For a CLOB book, the mid is `(best_bid + best_ask) / 2`. For an AMM book, the mid is the price that the AMM's state gives for a marginal trade.
+- `w_e` is the weight of book `e`. The registry section of the Source ID states the weights. It also states which books the price leaves out, and how the publisher converts a mid to the quote asset of the instrument, if it converts mids.
+- A book with liquidity on one side only has no mid, and the price does not use it. So bit 1 (one-sided) is `0`.
+- Bit 2 (crossed-or-locked) is `1` if a CLOB book that the price uses had `best_bid >= best_ask`.
+- `Input Timestamp` is the time of the newest book state that the price uses, on the clock that the registry section states.
 
 #### Window
 
@@ -345,7 +357,7 @@ The format is fixed-size and binary, so parsing requires no allocation, no strin
 
 ## Versioning and Forward Compatibility
 
-This document is version **3.1.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
+This document is version **3.2.0**, versioned independently of the other feed specs. The Schema Version byte in the frame header is `3` and equals this spec's MAJOR version, so it stays `3` for every `3.x.y` release and changes only on a breaking wire change. See the [Versioning Policy](../VERSIONING.md) for the full rule, the change classification, and the tag scheme.
 
 Future `3.x` versions of this specification MAY, without a Schema Version bump:
 
@@ -357,6 +369,8 @@ Future `3.x` versions of this specification MAY, without a Schema Version bump:
 Existing field layouts and semantics will not change within the `3.x` line. A change that moves or resizes a field, alters a message length, or redefines existing semantics requires a MAJOR release and a Schema Version bump, which old decoders MUST reject rather than parse.
 
 ### Changes
+
+**3.2.0** — added Method `6` (Cross-Book Weighted Mid), a book method: a weighted mean of the mids of the books that feed an aggregated book. For an AMM book, the mid is the price that its state gives for a marginal trade. The registry section of the Source ID states the weights, the books that the price leaves out, and any conversion. A publisher sends method `6` only under the Source ID of an aggregated book. Additive: receivers already MUST accept any `u8` in `Method` and treat an unknown non-zero value as `255`. No wire-layout change; Schema Version remains `3`.
 
 **3.1.0** — added Asset Class value `6` (Dated Future) to the value table, as top-of-book defines it. A publisher that sends `6` MUST set a non-zero `Expiry`. The top-of-book `Settle Type` rule does not apply, because this feed fixes `Settle Type` at `0`. Additive: receivers already MUST accept any `u8` and treat unknown values as `0`. No wire-layout change; Schema Version remains `3`. Also in this release: `char[N]` is UTF-8 text in place of ASCII, under the new [Text fields](#text-fields) rules. Every ASCII value stays valid. A publisher MUST write valid UTF-8, MUST truncate at a code point boundary and MUST NOT write `0x00` inside the text, and SHOULD write NFC. A decoder MUST accept bytes above `0x7F` and MUST NOT discard a message over invalid UTF-8. This is additive: it adds allowed values, and no field moves or changes size or meaning. A decoder that rejected bytes above `0x7F` must now accept them.
 
